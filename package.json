@@ -22,6 +22,7 @@
     "purge-community": "backends/desktop/bin/community.js"
   },
   "files": [
+    "README-zh.md",
     "lib",
     "docs",
     "install-desktop.sh",

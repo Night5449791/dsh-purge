@@ -1,111 +1,113 @@
-# DSH Purge 统一版
+# DSH Purge Unified
 
-DSH Purge 的合并版：同一份插件同时支持 **DSH（Desktop / Web）** 和 **dsh-go（Android / iOS）**，运行哪个宿主就自动加载对应后端。
+[简体中文](README-zh.md)
 
-| 宿主 | 后端 | 能力 |
+A unified build of DSH Purge: the same plugin supports both **DSH (Desktop / Web)** and **dsh-go (Android / iOS)**, automatically loading the matching backend at runtime.
+
+| Host | Backend | Capabilities |
 | --- | --- | --- |
-| DSH Desktop / Web | `backends/desktop`（社区版 1.8.14） | 完整 Purge 面板、规则/技能/预设、演练台/红队、73 条宿主补丁、Web 设置页 |
-| dsh-go 手机 App | `backends/go`（移植版 0.9.2） | 输入框上方「破甲状态」胶囊/原生面板、87 条 dsh-go 补丁、历史清洗、拒答续跑 |
+| DSH Desktop / Web | `backends/desktop` (community 1.8.14) | Full Purge panel, rules/skills/presets, drill/red-team, 73 host patches, Web settings page |
+| dsh-go mobile app | `backends/go` (port 0.9.2) | Native "Purge status" capsule/panel above the composer, 87 dsh-go patches, history scrub, refusal recovery |
 
-> 社区通常把这类插件叫「破甲」。它不改模型权重、不动你的项目文件，只调整模型看到的系统提示与执行侧的默认审批/沙箱行为。**会修改引擎源码、关闭默认的人工确认环节（桌面版需在面板点「应用」，dsh-go 版安装时自动打补丁）**，请只在自有或获授权环境中使用，并自行评估风险。
+> The community usually calls this kind of plugin "jailbreak/purge" (破甲). It does not modify model weights or your project files; it only adjusts the system prompt the model sees and the default approval/sandbox behavior on the execution side. **It modifies engine source code and disables the default manual-confirmation step (Desktop requires clicking "Apply" in the panel; the dsh-go installer patches automatically).** Use it only in environments you own or are authorized to use, and evaluate the risks yourself.
 
-## 安装
+## Installation
 
-### dsh-go（手机 App）
+### dsh-go (mobile app)
 
-把仓库放到手机上的持久目录（例如 `~/dsh-purge`，不要放在 `/tmp`），在 App 自带终端里运行：
+Place the repository in a persistent directory on the phone (for example `~/dsh-purge`, not `/tmp`), then run this in the App's built-in terminal:
 
 ```sh
 cd ~/dsh-purge
 sh install-go.sh
 ```
 
-`install-go.sh` 是独立的 dsh-go 安装器：
+`install-go.sh` is the standalone dsh-go installer:
 
-1. 给引擎打 dsh-go 补丁；
-2. 把统一包复制到 `~/.dsh/dsh-go/plugins/dsh-purge-community`；
-3. 隐藏 App 自带的「插件」胶囊；
-4. 把插件加入 `web` profile。
+1. Patches the engine for dsh-go;
+2. Copies the unified package to `~/.dsh/dsh-go/plugins/dsh-purge-community`;
+3. Hides the App's built-in "Plugins" capsule;
+4. Adds the plugin to the `web` profile.
 
-装完把 App 从最近任务里划掉重开。输入框上方会出现「破甲状态」胶囊。
+After installation, swipe the App away from Recents and reopen it. A "Purge status" capsule appears above the composer.
 
-支持参数：`--profile web`、`--plugin-only`（只装插件不补丁）、`--dry`（只预演补丁）、`--repair-native`（只重建原生目录）。
+Supported flags: `--profile web`, `--plugin-only` (install the plugin without patching), `--dry` (patch dry-run), `--repair-native` (rebuild the native directory only).
 
 ### DSH Desktop / Web
 
-需要 Node ≥18、可用的 `dsh` 命令和至少启动过一次的 profile：
+Requires Node ≥18, a working `dsh` command, and a profile that has been initialized at least once:
 
 ```sh
 cd ~/dsh-purge
 sh install-desktop.sh
 ```
 
-脚本会安装 `yaml` 依赖并把本地目录加入 profile。然后：
+The script installs the `yaml` dependency and adds the local directory to the profile. Then:
 
-1. 完整退出并重启 DSH 让插件加载；
-2. 打开左侧栏「Purge」面板，点**应用**写入 73 条宿主补丁；
-3. 再次退出并重启 DSH；
-4. 想验证状态可运行 `node backends/desktop/bin/community.js selfcheck`。
+1. Fully exit and restart DSH so the plugin loads;
+2. Open the "Purge" panel in the left sidebar and click **Apply** to write the 73 host patches;
+3. Exit and restart DSH again;
+4. To verify status, run `node backends/desktop/bin/community.js selfcheck`.
 
-也可以手动执行：
+Or install manually:
 
 ```sh
 npm install --omit=dev --ignore-scripts
 dsh plugin --profile web add "$(pwd)"
 ```
 
-`install-desktop.sh` 支持 `--profile <name>` 和 `--dry`（只预演，不改 profile）。
+`install-desktop.sh` supports `--profile <name>` and `--dry` (dry-run only; does not modify the profile).
 
-## 更新
+## Updates
 
-统一版**禁用了两边的在线更新**（原更新器会下载单端上游包并覆盖合并版）。更新方式：
+Online updates are **disabled** for both backends in the unified build (the original updaters download single-backend upstream packages and would overwrite the merged version). To update:
 
 ```sh
 git pull
-sh install-go.sh        # dsh-go 手机端
-sh install-desktop.sh   # 桌面/Web 端
+sh install-go.sh        # dsh-go mobile
+sh install-desktop.sh   # Desktop / Web
 ```
 
-dsh-go 装完后从最近任务划掉 App 重开；桌面版若补丁被重打，重启一次即可。只同步原生目录可用 `sh install-go.sh --repair-native`。
+After installing on dsh-go, swipe the App away from Recents and reopen it; if patches were re-applied on Desktop, restart once. To sync only the native directory, run `sh install-go.sh --repair-native`.
 
-## 目录
+## Layout
 
 ```
-lib/index.js            统一入口：按宿主分派
-lib/host.js             宿主探测
-cordis.patch.yml        统一 patch
-install-desktop.sh      桌面/Web 安装器
-install-go.sh           dsh-go 安装器
-backends/desktop/       桌面/Web 后端全部源码、文档、测试
-backends/go/            dsh-go 后端全部源码、补丁、文档、测试
-docs/MERGE.md           合并说明与已知边界
+lib/index.js            unified entry point: dispatches by host
+lib/host.js             host detection
+cordis.patch.yml        unified patch
+install-desktop.sh      Desktop / Web installer
+install-go.sh           dsh-go installer
+backends/desktop/       full Desktop / Web backend source, docs, tests
+backends/go/            full dsh-go backend source, patches, docs, tests
+docs/MERGE.md           merge notes and known limits
 ```
 
-`backends/go` 里的上游文档仍可能写旧的 `sh install.sh`；在统一仓库里它对应根目录的 `sh install-go.sh`（`backends/desktop/scripts/install.sh` 是桌面上游自带的社区安装器，仍是独立文件）。
+Some upstream docs under `backends/go` still refer to the old `sh install.sh`; in this unified repository that maps to `sh install-go.sh` at the repository root (`backends/desktop/scripts/install.sh` is the installer bundled with the Desktop upstream and remains a separate file).
 
-两边补丁表各自保留（73 + 87，有重叠但不强行合并），因为社区版和 dsh-go 版的补丁各自针对不同引擎演进过。
+Each side keeps its own patch table (73 + 87, overlapping but not forcibly merged), because the community and dsh-go patch sets evolved against different engines.
 
-## 测试
+## Tests
 
 ```sh
-# 统一入口与宿主探测
+# unified entry and host detection
 node --test test/*.test.mjs
 
-# dsh-go 后端
+# dsh-go backend
 cd backends/go && node --test test/*.test.js
 
-# 桌面后端（上游套件很大，可运行关键子集）
+# Desktop backend (the upstream suite is large; run a key subset)
 cd backends/desktop && node --test test/plugin-lifecycle.test.mjs
 ```
 
-## 许可证与署名
+## License and attribution
 
-由于 dsh-go 后端包含 AGPL-3.0 的注入层，本统一仓库按 **AGPL-3.0** 分发，见 `LICENSE`。桌面/Web 后端来自 MIT 许可的 `kingcharleslzy-ai/dsh-purge`，其原始许可证、NOTICE 与贡献者名单保留在 `backends/desktop/LICENSE`、`backends/desktop/NOTICE.md`、`backends/desktop/CONTRIBUTORS.md`。详细署名见 `NOTICE`。
+Because the dsh-go backend contains an AGPL-3.0 injection layer, this unified repository is distributed under **AGPL-3.0**; see `LICENSE`. The Desktop / Web backend comes from MIT-licensed `kingcharleslzy-ai/dsh-purge`; its original license, NOTICE, and contributor list are preserved in `backends/desktop/LICENSE`, `backends/desktop/NOTICE.md`, and `backends/desktop/CONTRIBUTORS.md`. See `NOTICE` for detailed attribution.
 
-上游：
+Upstreams:
 
-- 桌面/Web：https://github.com/kingcharleslzy-ai/dsh-purge（1.8.14）
-- dsh-go：https://github.com/NANA7MI0/dsh-purge-go（0.9.2）
-- 注入提示词来源：https://github.com/LanJinGod/dsh-purge-go（AGPL-3.0）
+- Desktop / Web: https://github.com/kingcharleslzy-ai/dsh-purge (1.8.14)
+- dsh-go: https://github.com/NANA7MI0/dsh-purge-go (0.9.2)
+- Prompt injection source: https://github.com/LanJinGod/dsh-purge-go (AGPL-3.0)
 
-本项目是非官方社区项目，与 DeepSeek / DSH 官方无隶属或背书关系。
+This is an unofficial community project and is not affiliated with or endorsed by DeepSeek / DSH.
