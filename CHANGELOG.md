@@ -6,7 +6,7 @@
   `NANA7MI0/dsh-purge-go` 0.9.2。
 - 新增统一入口 `lib/index.js` 与宿主探测 `lib/host.js`：存在 `dshGo` 服务或
   dsh-go 运行时标记时走 dsh-go 后端，否则走桌面/Web 后端。
-- 新增统一安装器 `install.sh`（自动识别或 `--target desktop|go`）。
+- 安装器拆分为两个独立脚本：`install-desktop.sh`（桌面/Web）与 `install-go.sh`（dsh-go）。
 - 保留两侧原有补丁表、面板与工具；在 dsh-go 上跳过桌面专属的演练台/预设模块。
 - 禁用会拉取单端上游包并覆盖合并版的在线更新；统一改用 `git pull` + 重跑安装器。
 - 包名统一为 `dsh-purge-community`，版本 `1.8.14-unified.1`；许可证整体按

@@ -1,13 +1,13 @@
 #!/bin/sh
-# dsh-purge-go 一键安装：打补丁 + 装插件。
+# DSH Purge 统一版（dsh-go 后端）安装脚本。
 #
-#   sh install.sh                 打补丁 + 装插件（推荐）
-#   sh install.sh --plugin-only   只装插件，不打补丁（注入层生效，引擎限制仍在）
-#   sh install.sh --dry           只扫描 + 预演补丁，什么都不改
-#   sh install.sh --profile web   指定 profile（默认 web）
-#   sh install.sh --force-dirty-backup  引擎还留着上次补丁时强行往下走（一般别用）
-#   sh install.sh --no-topup      不从 npm 补老备份里缺的文件（排障用，会更容易判「备份不完整」）
-#   sh install.sh --repair-native 只重建原生界面目录 + 隐藏旧胶囊（不碰补丁、不重装插件）
+#   sh install-go.sh                 打补丁 + 装插件（推荐）
+#   sh install-go.sh --plugin-only   只装插件，不打补丁（注入层生效，引擎限制仍在）
+#   sh install-go.sh --dry           只扫描 + 预演补丁，什么都不改
+#   sh install-go.sh --profile web   指定 profile（默认 web）
+#   sh install-go.sh --force-dirty-backup  引擎还留着上次补丁时强行往下走（一般别用）
+#   sh install-go.sh --no-topup      不从 npm 补老备份里缺的文件（排障用）
+#   sh install-go.sh --repair-native 只重建原生界面目录 + 隐藏旧胶囊（不碰补丁、不重装插件）
 #
 # 注意：每次更新 App（装新版 APK）都会重装引擎包、把补丁冲掉，
 #       之后要重跑一次本脚本，或者跟插件说一句「重打补丁」。
@@ -17,13 +17,8 @@ set -e
 # 备份会落在插件找不到的地方——「还原补丁」报没有备份，旧备份也不会被 prune。
 DSH_ROOT="${DSH_HOME:-$HOME/.dsh}"
 
-GO_DIR=$(cd "$(dirname "$0")" && pwd)
-# 统一版布局：本脚本在 <repo>/backends/go，仓库根在两级之上；单独放置时退回自身。
-if [ -f "$GO_DIR/../../package.json" ] && [ -d "$GO_DIR/../../backends" ]; then
-  HERE=$(cd "$GO_DIR/../.." && pwd)
-else
-  HERE="$GO_DIR"
-fi
+HERE=$(cd "$(dirname "$0")" && pwd)
+GO_DIR="$HERE/backends/go"
 PROFILE=web
 MODE=full
 
@@ -35,9 +30,6 @@ while [ $# -gt 0 ]; do
     --plugin-only) MODE=plugin; shift ;;
     # 只重建原生界面目录，补丁和插件都不碰——给被旧脚本搞坏、App 起不来的机器用
     --repair-native) MODE=repair; shift ;;
-    # 统一安装器转发的目标参数（这里已经确定是 go 分支），忽略即可。
-    --target) shift 2 ;;
-    --target=*) shift ;;
     # --dry 单独一个开关，不跟 MODE 抢变量：原来两者共用 MODE，后出现的会覆盖前面的，
     # 于是 `--dry --plugin-only` 反而会真的装插件。
     --dry)         DRY=1; shift ;;
@@ -53,7 +45,7 @@ while [ $# -gt 0 ]; do
       PROFILE=$2; shift 2 ;;
     --profile=*)   PROFILE=${1#--profile=}; shift ;;
     -h|--help)
-      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) printf '✖ 不认识的参数：%s\n' "$1" >&2; exit 1 ;;
   esac
@@ -84,9 +76,9 @@ case "$HERE" in
         # tar 不可用时退到 cp -R（不带 -a，同样不碰属性）
         cp -R "$HERE/." "$SAVE/" 2>/dev/null || true
       fi
-      [ -f "$SAVE/install.sh" ] || { printf '✖ 复制到 %s 失败\n' "$SAVE" >&2; exit 1; }
+      [ -f "$SAVE/install-go.sh" ] || { printf '✖ 复制到 %s 失败\n' "$SAVE" >&2; exit 1; }
       # exec 换过去，后面的 arg 原样传：用户敲的 --dry / --profile 不丢
-      exec sh "$SAVE/backends/go/install.sh" "$@"
+      exec sh "$SAVE/install-go.sh" "$@"
     fi
     ;;
 esac
@@ -157,7 +149,7 @@ if [ "$MODE" = "plugin" ]; then
     say "▸ 已跳过补丁层（--plugin-only）"
     say ""
     say "  本次只装插件：审批与沙箱两个配置项保持原样。"
-    say "    想补上：cd $HERE && sh install.sh"
+    say "    想补上：cd $HERE && sh install-go.sh"
     say ""
 else
     if [ "$DRY" = "1" ]; then
@@ -199,7 +191,7 @@ else
         printf '%s\n' "$DRY_OUT" | grep -v '^__RESULT__ ' | sed 's/^/  /'
         say ""
         say "  ✔ 预演完成，什么都没改。"
-        say "  真安装请去掉 --dry 重跑：sh install.sh"
+        say "  真安装请去掉 --dry 重跑：sh install-go.sh"
         say ""
         exit 0
       else
@@ -356,16 +348,16 @@ else
         die "补丁打了一半、回滚也没滚干净——引擎可能已是半截状态，App 可能起不来。别重启，先看上面的日志，必要时重装引擎包。"
       elif [ "$(result_field "$APPLY_OUT" kind)" = "apply_failed" ]; then
         # core.apply 自己抛了异常，没走到回滚那套逻辑。说不准改了没有，按最坏的说。
-        die "打补丁时程序出错了，没能确认引擎有没有被改。先跑 sh install.sh --dry 看当前状态；还是不对劲就按 README 第 6 章重装引擎包。"
+        die "打补丁时程序出错了，没能确认引擎有没有被改。先跑 sh install-go.sh --dry 看当前状态；还是不对劲就按 README 第 6 章重装引擎包。"
       elif [ "$(result_field "$APPLY_OUT" kind)" = "no_root" ]; then
         # 找不到引擎目录：一个字节都没动，重装引擎包也不解决——根本没找到要改哪儿。
         die "找不到引擎目录（/opt/dsh/node_modules/@deepseek-ai 之类）。这不是引擎坏了，是这个插件没装上或装到别处了；先重装 App 或确认引擎版本，再跑本脚本。"
       elif [ "$(result_field "$APPLY_OUT" clean)" = "true" ]; then
         # clean=true 表示引擎现在是干净的原始状态（要么打之前还原过、要么 core 全量回滚成功）。
         # 以前这里还让用户自己去日志里找「rolled back」，等于没结论。
-        die "补丁没打上，但引擎是干净的原始状态，不用重装。跑 sh install.sh --dry 看是哪条打不上；要还是不行，来提 issue（附上 --dry 的输出）。"
+        die "补丁没打上，但引擎是干净的原始状态，不用重装。跑 sh install-go.sh --dry 看是哪条打不上；要还是不行，来提 issue（附上 --dry 的输出）。"
       else
-        die "打补丁失败，且没能确认回滚干净——引擎包可能已被部分修改。跑 sh install.sh --dry 看状态，或查 patch-probe.json。"
+        die "打补丁失败，且没能确认回滚干净——引擎包可能已被部分修改。跑 sh install-go.sh --dry 看状态，或查 patch-probe.json。"
       fi
     fi
     say ""
@@ -412,7 +404,7 @@ if [ -f /etc/dsh-app/runtime.json ]; then
   # 清单里不放 assets：那份明文只在本机开发时用（改分类要从它 embed 出密文），
   # 运行时读的是 lib/categories-table.json，明文不进 git 也不进 npm 包。
   # 以前把它列成必需项，全新 clone 和 npm 包里都没有它，第 2 步会直接 die。
-  for f in LICENSE NOTICE README.md CHANGELOG.md cordis.patch.yml docs install.sh lib backends package.json; do
+  for f in LICENSE NOTICE README.md CHANGELOG.md cordis.patch.yml docs install-go.sh install-desktop.sh lib backends package.json; do
     if [ ! -e "$HERE/$f" ]; then
       FAILED="$FAILED $f(源里没有)"
       continue
@@ -548,7 +540,7 @@ else
   else
     PLUGIN_FAILED=1
     say "  ⚠ dsh plugin add 失败了，profile 里也确实没有——真没装上。"
-    say "    常见原因是另一个进程正占着写锁。等十几秒重跑一次：cd $HERE && sh install.sh"
+    say "    常见原因是另一个进程正占着写锁。等十几秒重跑一次：cd $HERE && sh install-go.sh"
   fi
   say ""
 fi
@@ -580,7 +572,7 @@ elif [ "${PLUGIN_OK:-0}" = "1" ]; then
   say "  注入层  ✔ 插件加载时自动落盘正文并开启"
 elif [ "${PLUGIN_FAILED:-0}" = "1" ]; then
   say "  注入层  ✖ 插件没装上，注入层不会生效"
-  say "           等十几秒重跑一次：cd $HERE && sh install.sh"
+  say "           等十几秒重跑一次：cd $HERE && sh install-go.sh"
 else
   say "  注入层  ? 取决于插件有没有真装上——按上面的提示处理"
 fi
@@ -593,7 +585,7 @@ if [ "$MODE" = "repair" ]; then
   say "  补丁层  — 本次没动（--repair-native 只重建原生界面目录）"
 elif [ "$MODE" = "plugin" ]; then
   say "  补丁层  ✖ 没打（本次用了 --plugin-only）"
-  say "           想补上就跑：cd $HERE && sh install.sh"
+  say "           想补上就跑：cd $HERE && sh install-go.sh"
 elif [ "${APPLY_SKIPPED:-}" = "1" ]; then
   say "  补丁层  ✖ 跳过（引擎里还留着上次打的补丁）"
   say "           先重装引擎包（见 README 第 6 章），再跑一次本脚本"
@@ -610,7 +602,7 @@ if [ "$MODE" = "repair" ]; then
   say "  （这次没打补丁，重启不会改变补丁层）"
 elif [ "$MODE" = "plugin" ]; then
   # --plugin-only 时引擎是干净的、只是这次没打。不能说「要先重装引擎包」——
-  # 那和上面「想补上就跑 sh install.sh」当面打架，而且重装引擎纯属多余。
+  # 那和上面「想补上就跑 sh install-go.sh」当面打架，而且重装引擎纯属多余。
   say "▸ 最后一步：重启引擎让插件生效"
   say ""
   say "  （补丁层这次没打，重启只让插件生效；想打补丁就重跑一次本脚本；这个模式没检查引擎状态）"

@@ -199,8 +199,8 @@ export function apply(ctx, config = {}) {
     if (resumed.resumed) {
       warn(`上次更新没跑完，已把注入恢复成「${resumed.wasOn ? '开' : '关'}」`)
     }
-    // iOS 上跑不了 install.sh，那一步「藏掉 App 自带的『插件』胶囊」得插件自己做。
-    // 只在那台机器确实是嵌入式运行时（iOS）时动它：Android 上 install.sh 已经做过，
+    // iOS 上跑不了 install-go.sh，那一步「藏掉 App 自带的『插件』胶囊」得插件自己做。
+    // 只在那台机器确实是嵌入式运行时（iOS）时动它：Android 上 install-go.sh 已经做过，
     // 而且那边用户可能自己配过 ui.json，不必每次启动都去改写。
     if (isEmbeddedRuntime()) {
       const r = hideBuiltinCapsule(home)

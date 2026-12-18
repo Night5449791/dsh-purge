@@ -60,7 +60,7 @@ function escapeRe(text) {
 export function packageEntries() {
   // 顺序：密文优先，明文只在开发态用。
   //
-  // 以前是明文优先。问题是 install.sh 以前会把 assets/ 整份复制进原生目录，
+  // 以前是明文优先。问题是 install-go.sh 以前会把 assets/ 整份复制进原生目录，
   // 而 0.7.2 之前 assets/categories.json 是被 git 跟踪的——老用户升上来，
   // 原生目录里还留着一份旧明文，于是读到的永远是它，仓库里新封的密文被完全架空。
   // 表现为「修了等于没修」，而且以后改分类也不会生效。

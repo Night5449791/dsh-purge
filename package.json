@@ -24,7 +24,7 @@
   "files": [
     "lib",
     "docs",
-    "install.sh",
+    "install-desktop.sh",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",
@@ -53,13 +53,13 @@
     "backends/go/patches",
     "backends/go/scripts",
     "backends/go/docs",
-    "backends/go/install.sh",
     "backends/go/package.json",
     "backends/go/README.md",
     "backends/go/CHANGELOG.md",
     "backends/go/LICENSE",
     "backends/go/NOTICE",
-    "backends/go/cordis.patch.yml"
+    "backends/go/cordis.patch.yml",
+    "install-go.sh"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",

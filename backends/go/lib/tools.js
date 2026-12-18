@@ -563,7 +563,7 @@ function statusText(snap) {
       '  胶囊、面板、状态条一起消失，而且它自己不会再出现。',
       '  更糟的是原生界面目录（~/.dsh/dsh-go/plugins/dsh-purge-community）如果同时残缺，',
       '  重启时读不到里面的文件，App 会把整个插件层拉黑，可能连安全模式都进不去。',
-      '  现在改还来得及：把仓库放到 ~/dsh-purge-go 再跑一次 install.sh，',
+      '  现在改还来得及：把仓库放到 ~/dsh-purge-go 再跑一次 install-go.sh，',
       '  或者点面板上的「重装」，它会自己搬。',
       '',
     )
@@ -1007,7 +1007,7 @@ export function registerTools(ctx, deps) {
           return {
             ok: false, mode, restartRequired: false,
             message: '没有可还原的补丁备份。\n'
-              + '备份只在「一键注入」或 install.sh 打补丁时创建；如果你是从市场装的、或者从没打过补丁，'
+              + '备份只在「一键注入」或 install-go.sh 打补丁时创建；如果你是从市场装的、或者从没打过补丁，'
               + '就没有备份可还原。要撤销补丁请重装引擎包（README 第 6 章）。',
             tail: '',
           }

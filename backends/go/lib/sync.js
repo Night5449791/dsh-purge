@@ -1,9 +1,9 @@
 // 把仓库里的一份，同步到 dsh-go 的原生界面目录。
 //
-// 为什么需要这个：原生目录是「复制」而不是软链（理由见 install.sh 第 2 步），
+// 为什么需要这个：原生目录是「复制」而不是软链（理由见 install-go.sh 第 2 步），
 // 所以 git pull 之后必须重新拷一遍，否则插件读到的还是旧代码。
 //
-// 策略和 install.sh 一致：先建到 .tmp、逐个校验、全通过才整体替换。
+// 策略和 install-go.sh 一致：先建到 .tmp、逐个校验、全通过才整体替换。
 // 中途失败就放弃，旧目录一点不动——这个目录残缺会让 App 整个起不来。
 import fs from 'node:fs'
 import path from 'node:path'
@@ -12,11 +12,11 @@ import { fileURLToPath } from 'node:url'
 
 const ITEMS = [
   'LICENSE', 'NOTICE', 'README.md', 'CHANGELOG.md',
-  'cordis.patch.yml', 'docs', 'install.sh',
+  'cordis.patch.yml', 'docs', 'install-go.sh', 'install-desktop.sh',
   'lib', 'backends', 'package.json',
 ]
 
-/** 原生目录路径：跟 install.sh 里那一份保持一致。 */
+/** 原生目录路径：跟 install-go.sh 里那一份保持一致。 */
 export function nativeDir() {
   const home = String(process.env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh')
   return path.join(home, 'dsh-go', 'plugins', 'dsh-purge-community')

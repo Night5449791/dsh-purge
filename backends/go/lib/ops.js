@@ -9,7 +9,7 @@ import { existsSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/** 插件仓库根（lib/ 的上一级）。用来找 install.sh 留下的旧备份。 */
+/** 插件仓库根（lib/ 的上一级）。用来找 install-go.sh 留下的旧备份。 */
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 /** 正文硬上限（字符）：防止一次误粘贴把组装撑爆。 */
@@ -174,7 +174,7 @@ export function enginePatched(root) {
   return out
 }
 
-/** 引擎里有没有补丁痕迹。哨兵串版，留给还需要它的事（install.sh、purge_status）。 */
+/** 引擎里有没有补丁痕迹。哨兵串版，留给还需要它的事（install-go.sh、purge_status）。 */
 export function hasPatchTraces(root) {
   return traceFiles(root).length > 0
 }
@@ -248,7 +248,7 @@ export function pruneOtherBackups(home, keepDir) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* 删不掉就留着，不影响功能 */ }
   }
   // 只清插件自己的备份目录，绝不动仓库目录下的 backup-*。
-  // 那是 install.sh 时代留下的、以及用户自己可能拷回来的备份，属于用户数据。
+  // 那是 install-go.sh 时代留下的、以及用户自己可能拷回来的备份，属于用户数据。
   try { for (const n of readdirSync(baseAbs)) kill(join(baseAbs, n)) } catch { /* 无目录 */ }
 }
 /**
@@ -261,7 +261,7 @@ export function patchApply(home, opts = {}) {
   if (opts.dry === true) {
     return {
       ok: false, applied: 0, failed: 0, files: [], logs: [],
-      errors: [{ error: 'patchApply 不支持 dry 模式；预演请用 install.sh --dry 或 purge-patch.mjs apply --dry' }],
+      errors: [{ error: 'patchApply 不支持 dry 模式；预演请用 install-go.sh --dry 或 purge-patch.mjs apply --dry' }],
       backupDir: '', rolledBack: false, rollbackFailed: false, rollbackMissed: [],
     }
   }
@@ -340,7 +340,7 @@ export function patchApply(home, opts = {}) {
       files: [],
       logs: ['nothing to apply (already up to date)'],
       errors: [],
-      // 带上那份备份的路径——调用方（install.sh 的收尾）会把��报给用户当还原凭据
+      // 带上那份备份的路径——调用方（install-go.sh 的收尾）会把��报给用户当还原凭据
       backupDir: reusableForShort.dir,
       rolledBack: false,
       rollbackFailed: false,
@@ -518,7 +518,7 @@ function firstReason(errors) {
 export function patchRevert(home, opts = {}) {
   // 两个来源都要看：
   //   ① 插件自己「应用补丁」时建的 <home>/dsh-purge/patch-backup/<stamp>/
-  //   ② install.sh 用 CLI 打补丁时留在仓库目录的 backup-<stamp>/
+  //   ② install-go.sh 用 CLI 打补丁时留在仓库目录的 backup-<stamp>/
   // 只认 ① 的话，第一次安装的人（补丁是脚本打的）点「还原补丁」永远说没有备份。
   // 提前定义：下面筛备份版本要用它，原来它在更后面才定义
   const rootNow = opts.root || detectRoot()
@@ -607,7 +607,7 @@ export function patchRevert(home, opts = {}) {
   }
 
   // 按 manifest 里的真实时间排序，不按目录名。
-  // 目录名有三处生成源：CLI 与插件用 toISOString()（UTC），install.sh 用 date（本地时间，
+  // 目录名有三处生成源：CLI 与插件用 toISOString()（UTC），install-go.sh 用 date（本地时间，
   // 比 UTC 快 8 小时）。两种口径混在同一目录里按字符串排，会把「19:45 本地」排到
   // 「12:38 UTC」后面——而后者其实更新。实测本机 21 份备份里，按名字取的最新
   // （20261119194549，11:45Z）与真实最新（20261119123838，12:38Z）就是错的。

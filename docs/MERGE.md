@@ -7,7 +7,8 @@ dsh-purge/
 ├── lib/index.js            统一入口：按宿主分派
 ├── lib/host.js             宿主探测（DSH vs dsh-go）
 ├── cordis.patch.yml        统一 profile patch（主插件 + 桌面附加模块）
-├── install.sh              统一安装器
+├── install-desktop.sh      桌面/Web 安装器
+├── install-go.sh           dsh-go 安装器
 ├── backends/desktop/       桌面/Web 后端（社区版 1.8.14）
 └── backends/go/            dsh-go 后端（移植版 0.9.2）
 ```
@@ -16,8 +17,8 @@ dsh-purge/
 
 - 插件运行时：环境变量 `DSH_PURGE_TARGET=go|desktop` 可强制指定；否则 Cordis 上下文中有
   `dshGo` 服务 → dsh-go，否则桌面/Web。
-- 安装器：`/etc/dsh-app/runtime.json` 存在，或 `$DSH_HOME/dsh-go` 存在 → dsh-go 分支，
-  否则桌面/Web 分支；也可用 `--target` 强制。
+- 安装器已拆分为两个独立脚本，不再自动判断：dsh-go 用 `install-go.sh`，
+  桌面/Web 用 `install-desktop.sh`。
 
 ## 各后端保留什么
 
@@ -32,7 +33,7 @@ dsh-purge/
 ## 已知边界
 
 - 在线更新被禁用：两边原更新器都会下载单端上游包并覆盖统一版。更新方式：
-  `git pull` 后重跑 `install.sh`（dsh-go 上会重打补丁并同步原生目录），再重启。
+  `git pull` 后重跑对应安装器（dsh-go 用 `install-go.sh`，会重打补丁并同步原生目录），再重启。
 - 在 dsh-go 上，桌面专属的演练台/预设/HTTP 桥模块会以空操作返回；桌面 UI 的
   Web 面板在 App 原生界面中不会加载，原生界面用「破甲状态」胶囊。
 - 两边数据目录沿用各自上游约定（`$DSH_HOME/dsh-purge`、

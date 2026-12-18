@@ -98,4 +98,4 @@ sh "$HERE/replace-repo.sh" "$TMP/new" "$REPO"
 echo ""
 echo "▸ 装到引擎（打补丁 + 同步原生目录 + 装插件）…"
 cd "$REPO"
-sh install.sh
+sh install-go.sh

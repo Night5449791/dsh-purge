@@ -27,7 +27,7 @@ backends/desktop/LICENSE、backends/desktop/NOTICE.md、backends/desktop/CONTRIB
 统一版改动
 ----------
 
-根目录 lib/index.js、lib/host.js、cordis.patch.yml、install.sh 与 docs/MERGE.md 由统一
+根目录 lib/index.js、lib/host.js、cordis.patch.yml、install-desktop.sh、install-go.sh 与 docs/MERGE.md 由统一
 合并工作添加；两个后端的运行时代码保留在 backends/ 下，仅做了包名/路径适配、
 在 dsh-go 上跳过桌面附加模块，以及禁用会覆盖合并版的在线更新。
 

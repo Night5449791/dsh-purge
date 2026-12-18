@@ -304,7 +304,7 @@ console.log('\n【参数对账】enum 取值与子命令 ↔ 文档')
 
   // ② install.sh 的参数
   //    从 case 分支里抠 --xxx，逐个在 README + docs/install.md 里找
-  const sh = read('install.sh')
+  const sh = fs.readFileSync(path.resolve(ROOT, '..', '..', 'install-go.sh'), 'utf8')
   // 只认 case 分支里的参数（形如 "    --dry)"），不认调用子命令时传的
   // （--out、--root、--backup 是 purge-patch.mjs 的参数，不是 install.sh 的）
   const flags = [...new Set([...sh.matchAll(/^\s+(--[a-z][a-z-]+)[)|]/gm)].map((m) => m[1]))]

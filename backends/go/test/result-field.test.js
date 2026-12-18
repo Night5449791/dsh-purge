@@ -15,7 +15,7 @@ const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 /** 从 install.sh 里把 result_field 函数原文抠出来，避免测试和实现各写一份。 */
 function extractFn() {
-  const src = fs.readFileSync(path.join(repo, 'install.sh'), 'utf8')
+  const src = fs.readFileSync(path.resolve(repo, '..', '..', 'install-go.sh'), 'utf8')
   const start = src.indexOf('result_field() {')
   assert.ok(start >= 0, 'install.sh 里找不到 result_field 函数')
   const end = src.indexOf('\n}', start)
@@ -61,7 +61,7 @@ test('结果行里字段顺序不同也能取对', () => {
 })
 
 test('install.sh 的分支只引用这些提取出来的字段（不再 grep 中文）', () => {
-  const src = fs.readFileSync(path.join(repo, 'install.sh'), 'utf8')
+  const src = fs.readFileSync(path.resolve(repo, '..', '..', 'install-go.sh'), 'utf8')
   // 允许的例外：在给人看的说明文字里提到中文没问题，这里只查「用于判分支的 grep」
   const bad = src.split('\n').filter((l) => /grep\s+-q/.test(l))
   assert.deepEqual(bad, [], '还有按中文文案判分支的 grep：\n' + bad.join('\n'))

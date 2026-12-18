@@ -12,7 +12,7 @@ import { appendDiag } from './home.js'
 import { pluginRootFor } from './version.js'
 
 /** 统一版提示：在线更新会拉取单端上游包并覆盖合并版，因此禁用。 */
-export const UNIFIED_UPDATE_NOTE = '统一版不做在线更新：请在仓库根目录 git pull，再重跑 sh install.sh（只同步原生目录可用 sh install.sh --repair-native）。'
+export const UNIFIED_UPDATE_NOTE = '统一版不做在线更新：请在仓库根目录 git pull，再重跑 sh install-go.sh（只同步原生目录可用 sh install-go.sh --repair-native）。'
 export const ONLINE_UPDATE_ENABLED = false
 
 const REPO = 'NANA7MI0/dsh-purge-go'

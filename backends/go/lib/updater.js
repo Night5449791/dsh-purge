@@ -40,7 +40,7 @@ function note(home, detail, extra) {
  * @returns {{ok: boolean, pid?: number, why?: string}}
  */
 export function startUpdate(home, repo, opts = {}) {
-  if (!ONLINE_UPDATE_ENABLED) return { ok: false, why: '统一版不支持在线更新，请 git pull 后重跑 sh install.sh' }
+  if (!ONLINE_UPDATE_ENABLED) return { ok: false, why: '统一版不支持在线更新，请 git pull 后重跑 sh install-go.sh' }
   try {
     const here = path.dirname(fileURLToPath(import.meta.url))
     const script = path.join(here, '..', 'patches', 'update-worker.mjs')
@@ -150,7 +150,7 @@ export function currentProfile() {
  * @returns {{ok: boolean, pid?: number, why?: string}}
  */
 export function startNpmUpdate(home, opts = {}) {
-  if (!ONLINE_UPDATE_ENABLED) return { ok: false, why: '统一版不支持在线更新，请 git pull 后重跑 sh install.sh' }
+  if (!ONLINE_UPDATE_ENABLED) return { ok: false, why: '统一版不支持在线更新，请 git pull 后重跑 sh install-go.sh' }
   try {
     const here = path.dirname(fileURLToPath(import.meta.url))
     const script = path.join(here, '..', 'patches', 'npm-update-worker.mjs')

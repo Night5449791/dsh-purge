@@ -47,9 +47,9 @@ export function nativeDir(home) {
 /**
  * 原生界面副本和仓库版本是否一致。
  *
- * 为什么需要单独判：原生副本是 install.sh 复制过去的一份独立拷贝，
+ * 为什么需要单独判：原生副本是 install-go.sh 复制过去的一份独立拷贝，
  * 不在 profile 的模块图里，也不受 versionMismatch 管辖。
- * 只要有人手动 git pull 之后没跑收尾（install.sh / 面板更新都会跑），
+ * 只要有人手动 git pull 之后没跑收尾（install-go.sh / 面板更新都会跑），
  * 就会出现「插件代码是新的、胶囊和面板还是旧的」这种混合态：
  * 重启后 versionMismatch 两边都是新版本、不报警，副本滞后被静默忽略。
  *
@@ -93,8 +93,8 @@ export function nativeMismatch(home) {
 /**
  * 插件仓库根目录（不是 lib/）。
  *
- * 必须回到上一级：install.sh、package.json 都在根上，
- * 只取 import.meta.url 的目录会拿到 lib/，拼出来的 install.sh 路径不存在（实测踩过）。
+ * 必须回到上一级：install-go.sh、package.json 都在根上，
+ * 只取 import.meta.url 的目录会拿到 lib/，拼出来的 install-go.sh 路径不存在（实测踩过）。
  * 测试要伪造位置时传一个目录进来，同样按「那是仓库根」处理。
  */
 export function pluginRootFor(rootOverride) {
@@ -121,9 +121,9 @@ export function isTempPath(p) {
 /**
  * 插件自身是否装在内存盘上。
  *
- * 为什么要判这个：install.sh 会把仓库路径写进 profile（link:/tmp/xxx），
+ * 为什么要判这个：install-go.sh 会把仓库路径写进 profile（link:/tmp/xxx），
  * 重启一清空那条软链就悬空，App 读不到插件、胶囊和面板一起消失。
- * 0.8.2 起 install.sh 会自己搬走，但「手动 dsh plugin add /tmp/xxx」绕过脚本时
+ * 0.8.2 起 install-go.sh 会自己搬走，但「手动 dsh plugin add /tmp/xxx」绕过脚本时
  * 只能靠这里在**重启之前**提醒。
  *
  * 为什么放在 version.js 而不是 dshgo.js：tools.js 也要用（模型调 purge_status 时

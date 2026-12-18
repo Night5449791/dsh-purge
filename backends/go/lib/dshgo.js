@@ -78,7 +78,7 @@ export function isEmbeddedRuntime() {
 
 /** 藏掉 App 自带的「插件」胶囊。
  *
- *  Android 上这事由 install.sh 第 3 步做；iOS 跑不了 shell，只能插件自己在 apply 里做。
+ *  Android 上这事由 install-go.sh 第 3 步做；iOS 跑不了 shell，只能插件自己在 apply 里做。
  *  行为与脚本一致：只往 hide 数组追加 pluginCapsule，用户配的其它项原样保留；
  *  已经有了就跳过；文件解析不了先备份原文再重建，不丢用户配置。
  *
@@ -1071,22 +1071,22 @@ export function installDshGo(ctx, deps) {
           // 更新：git pull --ff-only 拉代码，然后重打补丁。
           // 不重装插件——那一步会触发宿主重新装配，从插件内部调会把自己掐死。
           // 代码是软链进原生目录和 profile 的，pull 完重启就生效。
-          // 装在内存盘上时的「重装」：跑自己那份 install.sh，
+          // 装在内存盘上时的「重装」：跑自己那份 install-go.sh，
           // 它检测到脚本在临时目录会自动搬到 ~/dsh-purge-go 再继续。
           reinstall: () => {
             const root = pluginRootFor()
-            const script = path.join(root, 'install.sh')
+            const script = path.join(root, 'install-go.sh')
             if (!fs.existsSync(script)) {
               return { toast: '临时目录里已经没有安装脚本了，按 README 重新 clone 一份' }
             }
             // 一分钟内只允许跑一次。
             //
-            // 这里以前什么都不查：连点 5 下就起 5 个 install.sh 并发跑，
+            // 这里以前什么都不查：连点 5 下就起 5 个 install-go.sh 并发跑，
             // 两个进程同时 apply 补丁会各自读同一份原文件、各自 rename 覆盖，
             // 最坏能把引擎包写成半截（App 起不来），备份目录也会堆成好几份、
             // prune 互相删掉对方正在用的那份。
             //
-            // 为什么不用 update-state.json 的 isUpdating：install.sh 是独立进程，
+            // 为什么不用 update-state.json 的 isUpdating：install-go.sh 是独立进程，
             // 跑完不写那个文件，父进程也收不到它的 exit（spawn 时已经 unref）。
             // 拿个时间戳文件最省事，不依赖任何一方。
             const mark = path.join(String(home), 'dsh-purge', 'reinstall.at')
@@ -1129,12 +1129,12 @@ export function installDshGo(ctx, deps) {
                 // 但极端情况下（面板还没刷新）仍可能连点两下。
                 if (isUpdating(home)) return { toast: '正在安装，请稍候' }
                 const here = path.dirname(fileURLToPath(import.meta.url))
-                // 不能调 install.sh：它一上来就建补丁备份，撞上「引擎里已经有补丁」
+                // 不能调 install-go.sh：它一上来就建补丁备份，撞上「引擎里已经有补丁」
                 // 会直接报错退出（防止把已打补丁的状态存成原始状态），
                 // 而副本落后跟补丁毫无关系——只需把 lib/ 重拷一份。
                 const script = path.join(here, '..', 'patches', 'native-sync.mjs')
                 if (!fs.existsSync(script)) {
-                  return { toast: '找不到同步脚本，手动跑一次 sh install.sh' }
+                  return { toast: '找不到同步脚本，手动跑一次 sh install-go.sh' }
                 }
                 const repoDir = repoRoot() || path.dirname(path.dirname(script))
                 // 必须写 update-state.json：按钮的「更新/重读」是看 isUpdating() 决定的，
@@ -1166,7 +1166,7 @@ export function installDshGo(ctx, deps) {
                   }, 1500)
                   if (typeof quick.unref === 'function') quick.unref()
                   // 兜底：万一第一次推的时候还没写完，一分钟后再推一次。
-                  // install.sh 不认识 update-state.json，收尾得我们自己写——
+                  // install-go.sh 不认识 update-state.json，收尾得我们自己写——
                   // 不然状态永远停在 running，按钮要等 STALE_MS 才恢复。
                   const t = setTimeout(() => {
                     try {
@@ -1175,7 +1175,7 @@ export function installDshGo(ctx, deps) {
                         status: still ? 'done-with-problems' : 'done',
                         from,
                         to: still ? from : localVersion(),
-                        via: 'install.sh',
+                        via: 'install-go.sh',
                         problems: still ? ['原生副本还是旧的，安装脚本可能没跑完'] : [],
                         at: new Date().toISOString(),
                       }))
@@ -1185,7 +1185,7 @@ export function installDshGo(ctx, deps) {
                   if (typeof t.unref === 'function') t.unref()
                   return { toast: '正在后台重新安装，约一分钟' }
                 } catch {
-                  return { toast: '起不来安装脚本，手动跑一次 sh install.sh' }
+                  return { toast: '起不来安装脚本，手动跑一次 sh install-go.sh' }
                 }
             }
             if (isEmbeddedRuntime()) {
@@ -1479,7 +1479,7 @@ export function installDshGo(ctx, deps) {
                 // 把「引擎还有 N 个文件带补丁标记，请重装引擎包」这句最该看的吞掉。
                 // 真的一句原因都拿不到时，别弹「未知原因」（用户看到这个只会更困惑），
                 // 直接告诉他下一步做什么。
-                const why = String(r?.reason || r?.errors?.[0]?.error || '没拿到原因，跑 sh install.sh --dry 看当前状态')
+                const why = String(r?.reason || r?.errors?.[0]?.error || '没拿到原因，跑 sh install-go.sh --dry 看当前状态')
                 if (why.includes('没有可还原') || why.includes('备份目录为空')) {
                   // 没有备份说明这台机器从没打过补丁（--plugin-only 装的就是这样）。
                   // 原来那句"先点一键注入打一次"把人往反方向劝：用户选的就是不打。

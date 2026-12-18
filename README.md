@@ -17,10 +17,10 @@ DSH Purge 的合并版：同一份插件同时支持 **DSH（Desktop / Web）** 
 
 ```sh
 cd ~/dsh-purge
-sh install.sh
+sh install-go.sh
 ```
 
-安装器会自动识别为 dsh-go：
+`install-go.sh` 是独立的 dsh-go 安装器：
 
 1. 给引擎打 dsh-go 补丁；
 2. 把统一包复制到 `~/.dsh/dsh-go/plugins/dsh-purge-community`；
@@ -29,7 +29,7 @@ sh install.sh
 
 装完把 App 从最近任务里划掉重开。输入框上方会出现「破甲状态」胶囊。
 
-支持参数：`--target go`、`--profile web`、`--plugin-only`（只装插件不补丁）、`--dry`（只预演补丁）、`--repair-native`（只重建原生目录）。
+支持参数：`--profile web`、`--plugin-only`（只装插件不补丁）、`--dry`（只预演补丁）、`--repair-native`（只重建原生目录）。
 
 ### DSH Desktop / Web
 
@@ -37,7 +37,7 @@ sh install.sh
 
 ```sh
 cd ~/dsh-purge
-sh install.sh --target desktop
+sh install-desktop.sh
 ```
 
 脚本会安装 `yaml` 依赖并把本地目录加入 profile。然后：
@@ -54,16 +54,19 @@ npm install --omit=dev --ignore-scripts
 dsh plugin --profile web add "$(pwd)"
 ```
 
+`install-desktop.sh` 支持 `--profile <name>` 和 `--dry`（只预演，不改 profile）。
+
 ## 更新
 
 统一版**禁用了两边的在线更新**（原更新器会下载单端上游包并覆盖合并版）。更新方式：
 
 ```sh
 git pull
-sh install.sh          # 自动选择当前宿主
+sh install-go.sh        # dsh-go 手机端
+sh install-desktop.sh   # 桌面/Web 端
 ```
 
-dsh-go 装完后从最近任务划掉 App 重开；桌面版若补丁被重打，重启一次即可。只同步原生目录可用 `sh install.sh --repair-native`。
+dsh-go 装完后从最近任务划掉 App 重开；桌面版若补丁被重打，重启一次即可。只同步原生目录可用 `sh install-go.sh --repair-native`。
 
 ## 目录
 
@@ -71,11 +74,14 @@ dsh-go 装完后从最近任务划掉 App 重开；桌面版若补丁被重打�
 lib/index.js            统一入口：按宿主分派
 lib/host.js             宿主探测
 cordis.patch.yml        统一 patch
-install.sh              统一安装器
+install-desktop.sh      桌面/Web 安装器
+install-go.sh           dsh-go 安装器
 backends/desktop/       桌面/Web 后端全部源码、文档、测试
 backends/go/            dsh-go 后端全部源码、补丁、文档、测试
 docs/MERGE.md           合并说明与已知边界
 ```
+
+`backends/go` 里的上游文档仍可能写旧的 `sh install.sh`；在统一仓库里它对应根目录的 `sh install-go.sh`（`backends/desktop/scripts/install.sh` 是桌面上游自带的社区安装器，仍是独立文件）。
 
 两边补丁表各自保留（73 + 87，有重叠但不强行合并），因为社区版和 dsh-go 版的补丁各自针对不同引擎演进过。
 
