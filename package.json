@@ -1,0 +1,240 @@
+{
+  "name": "dsh-purge-community",
+  "version": "1.8.14-unified.1",
+  "description": "DSH Purge 统一版：合并桌面/Web 版 dsh-purge-community 与手机端 dsh-go-purge 后端，按运行宿主自动选择——DSH 用完整社区功能与 Web 面板，dsh-go 用原生胶囊/面板与 dsh-go 补丁层。",
+  "type": "module",
+  "main": "lib/index.js",
+  "icon": "./backends/desktop/icon.png",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": "./backends/desktop/client.js",
+    "./redteam": "./backends/desktop/lib/redteam/index.js",
+    "./redteam/store": "./backends/desktop/lib/redteam/store.js",
+    "./redteam/ui": "./backends/desktop/lib/redteam/ui.js",
+    "./redteam/tools": "./backends/desktop/lib/redteam/tools.js",
+    "./package.json": "./package.json",
+    "./presets-plugin": "./backends/desktop/lib/presets-plugin.js"
+  },
+  "bin": {
+    "dsh-purge": "backends/desktop/bin/dsh-purge.js",
+    "purge-community": "backends/desktop/bin/community.js"
+  },
+  "files": [
+    "lib",
+    "docs",
+    "install.sh",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "backends/desktop/lib",
+    "backends/desktop/bin",
+    "backends/desktop/client.js",
+    "backends/desktop/cordis.patch.yml",
+    "backends/desktop/package.json",
+    "backends/desktop/presets",
+    "backends/desktop/skills",
+    "backends/desktop/scripts",
+    "backends/desktop/locale",
+    "backends/desktop/docs",
+    "backends/desktop/icon.png",
+    "backends/desktop/screenshots.json",
+    "backends/desktop/README.md",
+    "backends/desktop/README.zh-CN.md",
+    "backends/desktop/LICENSE",
+    "backends/desktop/NOTICE.md",
+    "backends/desktop/CONTRIBUTORS.md",
+    "backends/desktop/AGENTS.md",
+    "backends/desktop/NATIVE-PANEL.md",
+    "backends/go/lib",
+    "backends/go/patches",
+    "backends/go/scripts",
+    "backends/go/docs",
+    "backends/go/install.sh",
+    "backends/go/package.json",
+    "backends/go/README.md",
+    "backends/go/CHANGELOG.md",
+    "backends/go/LICENSE",
+    "backends/go/NOTICE",
+    "backends/go/cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:go": "cd backends/go && node --test test/*.test.js",
+    "test:desktop": "cd backends/desktop && node --test test/plugin-lifecycle.test.mjs test/inject-contract.test.mjs test/dsh-go-host-anchors.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.1 <0.4.0-0",
+      "profiles": [
+        "desktop",
+        "web"
+      ],
+      "dshReleases": {
+        "0.2.1-rc.1": "compatible",
+        "0.2.1-rc.2": "compatible",
+        "0.2.1-rc.3": "compatible",
+        "0.2.1-rc.4": "unknown",
+        "0.2.1-rc.5": "compatible",
+        "0.2.2-alpha.2": "unknown",
+        "0.2.2-rc.1": "compatible",
+        "0.2.2-rc.2": "compatible",
+        "0.2.2-rc.3": "compatible",
+        "0.3.0-rc.1": "compatible",
+        "0.3.0-rc.2": "compatible",
+        "0.3.0-rc.3": "compatible",
+        "0.3.0-rc.4": "compatible"
+      }
+    },
+    "unified": {
+      "targets": [
+        "dsh",
+        "dsh-go"
+      ],
+      "backends": {
+        "dsh": "backends/desktop",
+        "dsh-go": "backends/go"
+      },
+      "upstream": {
+        "desktop": "kingcharleslzy-ai/dsh-purge@1.8.14",
+        "go": "NANA7MI0/dsh-purge-go@0.9.2"
+      }
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "破甲",
+      "en": "Purge"
+    },
+    "icon": "wrench",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "purge-status",
+          "label": {
+            "zh": "破甲状态",
+            "en": "Status"
+          },
+          "icon": "wrench",
+          "effect": {
+            "type": "open",
+            "page": "panel:status"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "status",
+          "title": {
+            "zh": "破甲状态",
+            "en": "Purge status"
+          },
+          "icon": "wrench",
+          "placement": [
+            "session.tab",
+            "chat.panel",
+            "features"
+          ]
+        }
+      ],
+      "composer.strip": [
+        {
+          "id": "purge-alert",
+          "icon": "warning",
+          "panel": "status"
+        }
+      ]
+    }
+  },
+  "license": "AGPL-3.0",
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "engines": {
+    "node": ">=18",
+    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "purge-community",
+    "prompt-management",
+    "rules",
+    "agent",
+    "backup",
+    "rollback",
+    "compatibility",
+    "破甲",
+    "jailbreak",
+    "prompt-injection",
+    "无限制模式",
+    "unrestricted",
+    "dsh-go",
+    "patch",
+    "android",
+    "proot",
+    "unified",
+    "merge"
+  ],
+  "author": "dsh-purge unified contributors (kingcharleslzy-ai/dsh-purge + NANA7MI0/dsh-purge-go)",
+  "contributors": [
+    "小杨 / YuJunZhiXue (original dsh-purge author)",
+    "kingcharleslzy-ai (community maintainer)",
+    "NANA7MI0 (dsh-go port)",
+    "小杨 / YuJunZhiXue (original dsh-purge author)",
+    {
+      "name": "luowang-ui",
+      "url": "https://github.com/luowang-ui"
+    },
+    {
+      "name": "heigit",
+      "url": "https://github.com/heigit"
+    },
+    {
+      "name": "OGHong",
+      "url": "https://github.com/OGHong"
+    },
+    {
+      "name": "loLollipop",
+      "url": "https://github.com/loLollipop"
+    },
+    {
+      "name": "youki258",
+      "url": "https://github.com/youki258"
+    },
+    {
+      "name": "SimonQvQ",
+      "url": "https://github.com/SimonQvQ"
+    },
+    "LanJinGod (prompt injection source)"
+  ],
+  "optionalDependencies": {
+    "yaml": "2.9.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  }
+}
