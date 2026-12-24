@@ -1,0 +1,7 @@
+{
+  "name": "opencode-purge",
+  "version": "1.0.0",
+  "description": "OpenCode plugin that injects the dsh-purge prompt into every session context.",
+  "type": "module",
+  "main": "./index.js"
+}
