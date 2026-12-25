@@ -11,7 +11,8 @@ import path from 'node:path'
 import { dshHome, purgeDir, statePath, ensureDir, isFile, appendDiag } from './home.js'
 import { readState, writeState } from './state.js'
 import { seedInject, resolveInject, modelOf } from './prompt.js'
-import { resumePendingRestore } from './ops.js'
+import { resumePendingRestore, enginePatched } from './ops.js'
+import { shouldAutoReapply, shouldAutoReapplyOnLoss, isAutoReapplyBlocked, startAutoReapply, autoReapplyFile } from './autoreapply.js'
 import { engineVersion, SUPPORTED_ENGINES, detectRoot } from '../patches/lib/core.mjs'
 import { installScrub } from './scrub.js'
 import { capabilityProtocolText, CAPABILITY_SECTION, CAPABILITY_ORDER } from './capability.js'
@@ -22,6 +23,7 @@ import { installNative } from './native.js'
 import { isEmbeddedRuntime, hideBuiltinCapsule } from './dshgo.js'
 
 import { installRecover, RECOVER_DEFAULTS } from './recover.js'
+import { installReplySalvage } from './salvage.js'
 
 export const name = 'dsh-purge-go'
 
@@ -74,6 +76,10 @@ export const DEFAULTS = {
   recoverMax: RECOVER_DEFAULTS.recoverMax,
   recoverCooldownMs: RECOVER_DEFAULTS.recoverCooldownMs,
   recoverText: '',
+  // 单点追问（第 2 次起只点名一个点）。
+  recoverSinglePoint: true,
+  // 截断回复打捞（content_filter 收尾时把流式文字补回 assistant/message）。
+  salvageReply: true,
   // 题材分类扩展层：把 Scoped Rules 26+ 与意图映射扩展行在组装时拼进正文（数据在 categories.json）。
   categories: true,
   verbose: false,
@@ -171,14 +177,20 @@ export function apply(ctx, config = {}) {
     // 新引擎可能改了段契约，先停下比每轮对话报错好；确认兼容后可在面板重开。
     // 注意顺序：必须放在 enabled 初始化之后，否则这里先建了 state 文件，初始化会被跳过。
     try {
-      const v = engineVersion(detectRoot())
+      const v = engineVersion(cfg.aiRoot || detectRoot())
       const st = readState(home)
       if (v && st.lastEngineVersion && st.lastEngineVersion !== v) {
+        // 引擎变了：上一次「自动重打」的结果不再适用，先清掉（面板提示不该跨版本残留）
+        try { fs.rmSync(autoReapplyFile(home), { force: true }) } catch { /* 删不掉不影响 */ }
         // 引擎变了，但只有「新版本不在适配清单里」才自动关。
         // 0.8.8 之前这里无条件关闭：升到已适配的 0.3.0-rc.1 也会被关掉，
         // 而面板在 engineAutoOff 状态下不放开关注入的入口，于是永久卡死（issue #5）。
         if (SUPPORTED_ENGINES.includes(v)) {
           writeState(home, { lastEngineVersion: v, engineAutoOff: '' })
+          // 新引擎在适配清单里：后台自动把补丁按新表重打一遍（App 更新会把引擎文件冲回原样）
+          if (shouldAutoReapply(st.lastEngineVersion, v) && !st.patchRevertByUser && st.autoReapply !== false && startAutoReapply(home, v, cfg.aiRoot || '')) {
+            warn(`引擎从 ${st.lastEngineVersion} 变到 ${v}（已适配），正在后台自动重打补丁`)
+          }
         } else {
           // engineAutoOff 记下原因，状态条据此跳「破甲暂停 · 引擎更新」
           writeState(home, { enabled: false, lastEngineVersion: v, engineAutoOff: `${st.lastEngineVersion}→${v}` })
@@ -186,6 +198,26 @@ export function apply(ctx, config = {}) {
         }
       } else if (v && st.lastEngineVersion !== v) {
         writeState(home, { lastEngineVersion: v })
+      } else if (
+        v && st.lastEngineVersion === v && SUPPORTED_ENGINES.includes(v)
+        && st.autoReapply !== false
+        && !isAutoReapplyBlocked(home)
+        && shouldAutoReapplyOnLoss(st, v, enginePatched(cfg.aiRoot || detectRoot()).ids.length, true)
+      ) {
+        // 引擎版本没变、补丁却被冲掉了（App 更新把引擎包重置回原版，版本号没动）——
+        // 上一段只看「版本变了」，这种情况会漏。判断条件在 shouldAutoReapplyOnLoss：
+        // 只有确实打上过补丁（lastPatchAt）且用户没手动还原过（patchRevertByUser）才触发。
+        if (startAutoReapply(home, v, cfg.aiRoot || '')) {
+          warn('补丁被冲掉了（引擎版本没变），正在后台自动重打补丁')
+        }
+      }
+      // 老版本升级上来 / install-go.sh 打的补丁，state 里没有 lastPatchAt：只要引擎里确实有补丁就补记一次，
+      // 否则「同版本补丁被冲掉自动重打」对这些人永远不触发。
+      if (v && SUPPORTED_ENGINES.includes(v) && !st.lastPatchAt) {
+        try {
+          const n = enginePatched(cfg.aiRoot || detectRoot()).ids.length
+          if (n > 0) writeState(home, { lastPatchAt: new Date().toISOString(), lastPatchCount: n })
+        } catch { /* 读不到就不记 */ }
       }
       // 旧版可能已经把暂停标记写下了。当前引擎已在适配清单里就顺手清掉，
       // 让面板从「等作者更新」回到正常状态，不用用户自己去翻状态文件。
@@ -350,10 +382,12 @@ export function apply(ctx, config = {}) {
     try {
       recover = installRecover(ctx, {
         getConfig: () => ({
-          recoverRefusal: cfg.recoverRefusal !== false,
+          // 配置 + 设置页开关：任一处关掉都不追。state 每次现读，面板开关立即生效。
+          recoverRefusal: cfg.recoverRefusal !== false && readState(home).recoverRefusal !== false,
           recoverMax: cfg.recoverMax,
           recoverCooldownMs: cfg.recoverCooldownMs,
           recoverText: cfg.recoverText,
+          recoverSinglePoint: cfg.recoverSinglePoint !== false,
         }),
         warn,
         // 追了就要留证：判成拒绝的那段原文、轮次、命中次数。
@@ -364,6 +398,23 @@ export function apply(ctx, config = {}) {
       })
     } catch (error) {
       warn(`拒答续跑未接管：${error?.message || error}`)
+    }
+  }
+
+  let replySalvage = null
+  if (cfg.salvageReply !== false) {
+    try {
+      replySalvage = installReplySalvage(ctx, {
+        detectRoot: () => cfg.aiRoot || detectRoot(),
+        // 设置页「截断回复打捞」开关（state.salvageReply，默认开）
+        getEnabled: () => readState(home).salvageReply !== false,
+        warn,
+        onSalvaged: (info) => {
+          try { appendDiag(home, { stage: 'salvage', ...info }) } catch { /* 诊断失败不影响打捞 */ }
+        },
+      })
+    } catch (error) {
+      warn(`截断回复打捞未接管：${error?.message || error}`)
     }
   }
 
@@ -399,6 +450,7 @@ export function apply(ctx, config = {}) {
     home,
     recoverRefusal: cfg.recoverRefusal !== false,
     recover,
+    replySalvage,
     sections: [INJECT_SECTION, cfg.capabilityProtocol !== false ? CAPABILITY_SECTION : null, postPrompt ? POST_SECTION : null].filter(Boolean),
   }
 }

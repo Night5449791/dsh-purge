@@ -22,9 +22,11 @@ test('each release uses its own declared compatibility; historical absence keeps
  assert.equal(versions.find(v=>v.version==='1.6.5').engines.dsh,'>=0.2.1-rc.1 <0.2.2-0');
 });
 
-test("the install manifest pins the package archive to its own release tag", async () => {
+test("the install manifest pins the package archive to its upstream release tag", async () => {
   const {readFile} = await import("node:fs/promises");
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  // 统一版的包版本带 -unified.N 后缀，官方 tarball 仍是对应上游标签。
+  const upstreamVersion = pkg.version.replace(/-unified\..*$/, "");
   assert.equal(pkg.dsh.install.tarball,
-    `https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v${pkg.version}/${pkg.name}-${pkg.version}.tgz`);
+    `https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v${upstreamVersion}/${pkg.name}-${upstreamVersion}.tgz`);
 });

@@ -9,8 +9,8 @@ dsh-purge/
 ├── cordis.patch.yml        统一 profile patch（主插件 + 桌面附加模块）
 ├── install-desktop.sh      桌面/Web 安装器
 ├── install-go.sh           dsh-go 安装器
-├── backends/desktop/       桌面/Web 后端（社区版 1.8.14）
-└── backends/go/            dsh-go 后端（移植版 0.9.2）
+├── backends/desktop/       桌面/Web 后端（社区版 1.8.24）
+└── backends/go/            dsh-go 后端（移植版 0.9.9）
 ```
 
 ## 宿主判定

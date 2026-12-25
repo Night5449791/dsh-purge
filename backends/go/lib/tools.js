@@ -17,6 +17,7 @@ import {
   categoryReset,
   categoryBake,
   findReusableBackup,
+  hasUsableBackup,
 } from './ops.js'
 import { dshHome } from './home.js'
 import { detectRoot, engineVersion, SUPPORTED_ENGINES } from '../patches/lib/core.mjs'
@@ -25,7 +26,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { RUNNING_VERSION, diskVersion, versionMismatch } from './version.js'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 
 /** 包根（lib/ 的上一级），用来找 patches/purge-patch.mjs。 */
 const PKG_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -91,6 +92,8 @@ const STATUS_SCHEMA = {
         tally: { type: 'object', additionalProperties: true },
         error: { type: 'string' },
         applicable: { type: 'number' },
+        // 卡死态：补丁还在、但找不到可用备份（与面板 dshgo.collect 的 engineStuck 同口径）。
+        stuck: { type: 'boolean' },
         pending: {
           type: 'array',
           items: {
@@ -208,8 +211,9 @@ const APPLY_SCHEMA = {
 }
 
 /** 补丁层快照：按状态分布。只在被调用时扫盘，带 30 秒缓存。条数从表里读，不写死。 */
-function patchInfo() {
-  const p = patchSnapshot()
+export function patchInfo(aiRoot, snap) {
+  // snap 可由调用方传进来（面板 collect 已经扫过一次 patchSnapshot，别再扫第二遍）。
+  const p = snap || patchSnapshot(aiRoot)
   // 剔掉反向补丁（#2/#3）：它们的判据就是官方原版文案，不改任何文件。
   // 面板（lib/dshgo.js 的 collect）已经剔了，这里不剔会导致
   // 「面板写 58/58、工具卡写 60/86」，同一台机器两个数。
@@ -225,6 +229,23 @@ function patchInfo() {
     error: String(p.error || ''),
     // 手机上有目标的条数：总数里减去目标是桌面包的那些，本来就不适用
     applicable: Math.max(0, total - noPkg),
+    // 卡死态：补丁在引擎里、却找不到可用备份（patchApply/patchRevert 都会失败，只能重装引擎包）。
+    // 判据与面板 dshgo.collect 的 engineStuck 同口径：用未剔除反向补丁的全量 rows 收集 requiredRels，
+    // 再加 patchRevert 会做的「备份 sha256 对不对」检查。
+    stuck: (() => {
+      try {
+        if (!(Number(tally.applied) > 0 && p.root)) return false
+        const rels = new Set()
+        for (const row of (p.rows || [])) {
+          for (const f of row.files || []) {
+            try { rels.add(relative(p.root, f)) } catch { /* 跳过 */ }
+          }
+        }
+        // 与 patchRevert 的候选检查同口径（主备份 + 仓库根副备份里有没有一份能用的）——
+        // 只看 findReusableBackup 返回的最早那份会把「主备份坏、副备份好」误判成卡死。
+        return !hasUsableBackup(dshHome(), engineVersion(p.root), { requiredRels: rels })
+      } catch { return false }
+    })(),
     // 只留「该打却没打上」的，按 id 排序，给 statusText 和模型读
     // partial 不算「该打没打上」——它是「多套写法里命中了一套」，那套已经改好了，
     // 列进 pending 只会让人以为出了问题。
@@ -350,6 +371,13 @@ function patchVerdict(patches) {
   // 实测 applied 9 + partial 5 时，verdict 说「只有 9 条生效」，而异常块因为 landed=14 不出现。
   const applied = landedOf(patches)
   if (!applicable) return '补丁层未扫描到引擎目录，无法判断。'
+  // 补丁在、备份没了：还原会被拒，别再说「正常」——模型转述这句会让用户以为没事。
+  if (patches?.stuck) {
+    return (
+      '破甲补丁层虽然在跑，但找不到可用的原始备份——点「还原补丁」会失败。' +
+      '需要重装引擎包（在引擎根目录跑 npm install --force，见 README 第 6 章），再重打补丁、重启引擎。'
+    )
+  }
   // 补丁被 App 更新冲掉时 applied 会掉到个位数，这时不能还说「完全正常」——
   // 模型转述时多半只抄这一句，抄错比不抄更糟。
   if (applied < PATCH_BROKEN_THRESHOLD) {
@@ -371,6 +399,10 @@ function patchVerdict(patches) {
  * 免得模型自己猜——它拿到结构化 JSON 时经常只念数字、不解释原因。
  */
 function pendingSummary(patches) {
+  // 卡死态优先：这时即使补丁全打上（pending 为空），也不能返回「破甲能力完全正常」。
+  if (patches?.stuck) {
+    return '【结论】破甲补丁层虽然在跑，但找不到可用的原始备份——点「还原补丁」会失败。需要重装引擎包（在引擎根目录跑 npm install --force，见 README 第 6 章），再重打补丁、重启引擎。'
+  }
   const list = Array.isArray(patches?.pending) ? patches.pending : []
   const missing = Array.isArray(patches?.missing) ? patches.missing : []
   const tally = patches?.tally || {}
@@ -547,7 +579,7 @@ function layerSummary(rows) {
   }
   return out
 }
-function statusText(snap) {
+export function statusText(snap) {
   const lines = []
   // 装在内存盘上：这一段必须排最前。
   //
@@ -587,6 +619,9 @@ function statusText(snap) {
   const p = snap.patches || {}
   lines.push('【补丁层】')
   if (p.ok) {
+    if (p.stuck) {
+      lines.push('  ⚠️ 找不到可用的原始备份：点「还原补丁」会失败；需要重装引擎包（在引擎根目录跑 npm install --force），再重打补丁、重启引擎。')
+    }
     const t = p.tally || {}
     const order = ['applied', 'partial', 'hit', 'drifted', 'miss', 'no_needle', 'no_file', 'no_pkg']
     const label = {
@@ -707,7 +742,7 @@ export function registerTools(ctx, deps) {
     },
     async execute() {
       const current = snap()
-      const patches = patchInfo()
+      const patches = patchInfo(config?.aiRoot)
       return {
         enabled: current.enabled,
         bytes: current.bytes,
@@ -1007,7 +1042,7 @@ export function registerTools(ctx, deps) {
           return {
             ok: false, mode, restartRequired: false,
             message: '没有可还原的补丁备份。\n'
-              + '备份只在「一键注入」或 install-go.sh 打补丁时创建；如果你是从市场装的、或者从没打过补丁，'
+              + '备份只在「一键开启」或 install-go.sh 打补丁时创建；如果你是从市场装的、或者从没打过补丁，'
               + '就没有备份可还原。要撤销补丁请重装引擎包（README 第 6 章）。',
             tail: '',
           }

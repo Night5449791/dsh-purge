@@ -39,6 +39,12 @@ export function loadPatches(file) {
 }
 
 /** 找引擎包目录。显式参数 > 环境变量 > 常见安装位置 > npm 全局根。找不到抛错。 */
+// npm root -g 的结果按当前家目录缓存：它是同步子进程，手机上一次 300–800ms。
+// 以前 detectRoot 每次都在候选循环之前跑它——collect 每 30 秒一次、每次切页也可能撞上，
+// 事件循环被堵住，App 取面板视图的请求只能排队干等（用户看到的是「切页签转圈」）。
+// 按家目录分键（npm 全局根受 ~/.npmrc 影响）；只在成功拿到非空结果时才记下，失败下次还能重试。
+const NPM_GLOBAL_ROOT = new Map();
+
 export function detectRoot(explicit) {
   const fromArg = explicit || process.env.DSH_AI_ROOT;
   if (fromArg) return fromArg;
@@ -48,11 +54,20 @@ export function detectRoot(explicit) {
     "/usr/local/lib/node_modules/@deepseek-ai",
     "/usr/lib/node_modules/@deepseek-ai",
   ];
-  try {
-    const g = execFileSync("npm", ["root", "-g"], { stdio: "pipe" }).toString().trim();
-    candidates.push(path.join(g, "@deepseek-ai"));
-  } catch { /* npm may be absent */ }
+  // 先把常见位置查完；都不在才去问 npm，而且只问一次、结果缓存。
   for (const c of candidates) if (fs.existsSync(c)) return c;
+  const homeKey = os.homedir();
+  if (!NPM_GLOBAL_ROOT.has(homeKey)) {
+    try {
+      const found = execFileSync("npm", ["root", "-g"], { stdio: "pipe" }).toString().trim();
+      if (found) NPM_GLOBAL_ROOT.set(homeKey, found);
+    } catch { /* npm may be absent */ }
+  }
+  const npmRoot = NPM_GLOBAL_ROOT.get(homeKey);
+  if (npmRoot) {
+    const g = path.join(npmRoot, "@deepseek-ai");
+    if (fs.existsSync(g)) return g;
+  }
   // 加一句人话：iOS 等嵌入式运行时上这个错误是常态，不是装错了。
   // 只多一截括号，CLI 和工具返回都能看懂，不影响 --root 的用法。
   throw new Error("cannot locate @deepseek-ai; pass --root <dir>（iOS 版引擎在 App 内部，补丁层用不了；注入层不受影响）");
@@ -230,7 +245,7 @@ export function isDone(e, text) {
     // ② 本机这份文件根本没有这段（版本分支不同）——apply 会因 pat 不存在而跳过。
     // 不这么判的话 #56 的 edit5 会永远 partial：它的 pat 在本机出现 0 次、
     // isDone 又只查完整 rep（永远不在），于是 install.sh --dry 每次都说要改它，
-    // 用户反复点「一键注入」也消不掉那条待办。
+    // 用户反复点「一键开启」也消不掉那条待办。
     if (!text.includes(e.pat)) return true;
     return text.includes(rep);
   }
@@ -510,7 +525,7 @@ export function apply(root, opts = {}) {
     // 先删文件、再建备份，那份备份里就没有它，restore 也补不回来。
     // 目标文件整个不见了（no_file）：这条补丁没有任何可改的地方。
     // 必须在下面的 wanted 判断**之前**处理——no_file 不在 wanted 里，
-    // 放后面会被 continue 掉，于是什么都不记，用户点「一键注入」看到的是
+    // 放后面会被 continue 掉，于是什么都不记，用户点「一键开启」看到的是
     // applied=0 + nothing to apply，完全不知道引擎缺文件。
     if (r.status === "no_file") {
       logs.push("skip " + r.id + " " + (r.name || "") + " :: 目标文件不存在（引擎可能被删过文件，重装引擎包可恢复）");
@@ -656,7 +671,7 @@ export function apply(root, opts = {}) {
       backupDir: null, applied: 0, failed: 0, files: [], logs,
       errors: [{
         kind: "incomplete_backup",
-        error: `备份不完整：它还缺 ${dirtyMissed.length} 个目标文件（如 ${dirtyMissed[0]}），而这些文件现在已经被打过补丁。继续复用会把脏内容存成原始状态。先按 README 第 6 章重装引擎包，再点一键注入。`,
+        error: `备份不完整：它还缺 ${dirtyMissed.length} 个目标文件（如 ${dirtyMissed[0]}），而这些文件现在已经被打过补丁。继续复用会把脏内容存成原始状态。先按 README 第 6 章重装引擎包，再点一键开启。`,
       }],
       rolledBack: false, rollbackFailed: false, rollbackMissed: [],
     };
@@ -817,7 +832,7 @@ export function apply(root, opts = {}) {
     logs,
     errors,
     // 目标文件整个不见了的补丁：调用方要把它们报出来，
-    // 否则「一键注入」在这种引擎上就是静默空转（applied=0、nothing to apply）
+    // 否则「一键开启」在这种引擎上就是静默空转（applied=0、nothing to apply）
     missingFiles,
     rolledBack,
     rollbackFailed, // true = 想回滚但没滚干净，调用方必须如实告知用户
@@ -877,16 +892,16 @@ export function restore(backupDir, opts = {}) {
   //      备份里的原始文件仍然是这版引擎的原始文件，还原本身没风险；
   //      但按设计「备份必须是当前状态的原始版」，所以还是提示重建一次。
   //   ② 引擎版本变了、但新版在 SUPPORTED_ENGINES 里 → 我们已经适配过，重新打补丁即可。
-  //   ③ 引擎版本变了、且没适配过 → 拒绝还原，并明确告诉用户：这时候点一键注入可能把引擎弄崩。
+  //   ③ 引擎版本变了、且没适配过 → 拒绝还原，并明确告诉用户：这时候点一键开启可能把引擎弄崩。
   const appMismatch = Boolean(backupApp && currentApp && backupApp !== currentApp);
   const engineMismatch = Boolean(backupVersion && currentVersion && backupVersion !== currentVersion);
   const engineSupported = engineMismatch && SUPPORTED_ENGINES.includes(currentVersion);
   if (engineMismatch && !engineSupported) {
     // ③ 没适配过这个引擎：拒绝，并且说清风险。
-    // 这时候让用户去点「一键注入」是危险的——补丁按旧版代码写，打到新版上可能把引擎弄崩。
+    // 这时候让用户去点「一键开启」是危险的——补丁按旧版代码写，打到新版上可能把引擎弄崩。
     errors.push({
       error: `备份来自引擎 ${backupVersion}，当前引擎是 ${currentVersion}，这个版本本插件还没适配。` +
-        "现在不能还原，也先别点「一键注入」——补丁是照旧版代码写的，打到新版引擎上有可能让它起不来。" +
+        "现在不能还原，也先别点「一键开启」——补丁是照旧版代码写的，打到新版引擎上有可能让它起不来。" +
         "等插件发新版适配之后再动，或者先按 README 第 6 章把引擎包重装回原版。",
       kind: 'engine_unsupported',
     });
@@ -894,7 +909,7 @@ export function restore(backupDir, opts = {}) {
     // ② 引擎变了但我们适配过：可以放心重打。
     errors.push({
       error: `备份来自引擎 ${backupVersion}，当前是 ${currentVersion}。这个版本已经适配，` +
-        "点「一键注入」重打一次就会生成当前版本的备份。",
+        "点「一键开启」重打一次就会生成当前版本的备份。",
       kind: 'engine_supported',
     });
   } else if (appMismatch) {
@@ -902,9 +917,9 @@ export function restore(backupDir, opts = {}) {
     // 跟当前磁盘上的文件是同一份，还原回去没有风险。**只警告，不拒绝。**
     //
     // 2026-11-23 改：原来这里 push 到 errors 并 return，结果是一条死锁——
-    // 面板「一键注入」现在必经一次 restore 还原，而 restore 因为 App 版本变了就拒，
+    // 面板「一键开启」现在必经一次 restore 还原，而 restore 因为 App 版本变了就拒，
     // 于是补丁打不上、还原也撤不掉；唯一的刷新入口（apply 里重建 manifest）永远到不了。
-    // 报错文案还写着「点一键注入重打一次即可」，而用户点的正是它——自相矛盾。
+    // 报错文案还写着「点一键开启重打一次即可」，而用户点的正是它——自相矛盾。
     warnings.push(`备份是在 App ${backupApp} 上打的，现在是 ${currentApp}。引擎包没变，可以正常还原；`
       + "下次注入会生成对齐当前 App 版本的新备份。");
   } else if (backupVersion === null && manifest !== null) {

@@ -40,9 +40,9 @@ console.log('\n【1】版本号')
   console.log('    （文档里其它版本号属引擎/App/npm 旧包，不机械核）')
 }
 
-console.log('\n【2】面板描述（三块 + 四个按钮）')
+console.log('\n【2】面板描述（状态页摘要/补丁格/按钮/底部按钮 + v2 四个列表页签）')
 {
-  const expectButtons = ['重读', '一键注入', '开关注入']
+  const expectButtons = ['重读', '一键开启', '开关注入']
   const home = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'cons-'))
   // 先建 home 再建视图：buildView 要读 profile 判断「重装是否跑完」，
   // 不传 home 就会读真实的那份，本机装法一变测试结果就飘。
@@ -55,13 +55,18 @@ console.log('\n【2】面板描述（三块 + 四个按钮）')
   }
   if (data.buttonItems.length > 4) fail('按钮超过 4 个（App 会丢掉多出来的）')
   else pass('按钮 ' + data.buttonItems.length + ' 个，含 ' + expectButtons.join('/'))
-  // v2 用的是 items（页签），v1 是 children；两种都按「顶层最多 4 个」验。
-  // 「最多 4 个」是 v2 页签数的约束；v1 的 stack 没有这个上限（降级时是 5 块）。
-  // v1 只查每个 actions 块自己的 4 个上限，那已由下面那条覆盖。
+  // v2：根 stack 的 children 前 4 个是页签节点（每个 stack 里包一个 list 单行：图标+标题+副标题+切页动作），
+  // 后面才是当前页的块；v2 必须正好 4 个页签，缺一个/多一个都判失败。
+  // v1（降级单页）没有页签，只查每个 actions 块自己的 4 个上限（已由下面那条覆盖）。
+  const isTabNode = (n) => !!n && n.type === 'stack' && Array.isArray(n.children) && n.children[0]?.type === 'list' && n.children[0].items?.[0]?.action?.id === 'switchTab'
+  const tabCount = (() => { const kids = view.type === 'stack' && Array.isArray(view.children) ? view.children : []; let k = 0; while (isTabNode(kids[k])) k++; return k })()
   if (view.type === 'tabs') {
     const n = (view.items || []).length
     if (n > 4) fail('页签 ' + n + ' 个 > 4')
     else pass('面板 ' + n + ' 个页签')
+  } else if (view.v === 2) {
+    if (tabCount !== 4) fail('v2 面板应有 4 个列表页签，实际 ' + tabCount)
+    else pass('面板 4 个列表页签')
   } else {
     pass('面板 v1 单页（' + (view.children || []).length + ' 块，无页签上限）')
   }
@@ -108,7 +113,7 @@ console.log('\n【3.4】有变体的补丁至少能命中一个')
 if (!hasEngine) { console.log('    跳过：没有引擎包') } else {
   // 0.7.4 的 SCRUB_HISTORY 只认一种 return 写法，另一些 dsh-go 版本会把那一行包成
   // dshGoRecall.tagHistory(...)，于是 probe 判 miss、面板一直挂「1 条待处理」、
-  // 点一键注入也消不掉。加变体能解决，但下次再写新补丁还会踩同一个坑——
+  // 点一键开启也消不掉。加变体能解决，但下次再写新补丁还会踩同一个坑——
   // 所以这里加一条硬检查：凡是给了多个变体的补丁，不能一个都命中不了。
   const rows = probe(ENGINE)
   const byName = new Map(rows.map((r) => [r.name, r]))
@@ -245,7 +250,7 @@ console.log('\n【文案对账】按钮名与面板文案 ↔ 文档')
     // 安装位置相关
     '临时目录', '重装', '持久位置', '内存盘', '持久目录',
     // 两层状态
-    '补丁', '注入', '还原补丁', '一键注入', '开关注入', '注入层', '补丁层',
+    '补丁', '注入', '还原补丁', '一键开启', '开关注入', '注入层', '补丁层',
     // 动作
     '重启', '更新', '重读', '划掉 App',
     // 界面载体
@@ -379,7 +384,11 @@ console.log('\n【6】文件结构')
       // 那种目录里跑这个脚本会抛 ChildProcessError，把后面【7】【8】两组带崩。
       let tracked = null
       try {
-        tracked = execSync('git ls-files', { cwd: ROOT, encoding: 'utf8' }).trim().split('\n').filter(Boolean).length
+        // 仓库里的文件 = 已跟踪 + 未跟踪但没被忽略的（未提交的新增文件也要算，
+        // 否则 README 写「全部文件」会和实际差一截）。
+        const trackedList = execSync('git ls-files', { cwd: ROOT, encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+        const otherList = execSync('git ls-files --others --exclude-standard', { cwd: ROOT, encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+        tracked = new Set([...trackedList, ...otherList]).size
       } catch {
         console.log('    ⚠ 没有 .git 或 git 不可用，跳过文件数核对')
       }
@@ -392,6 +401,43 @@ console.log('\n【6】文件结构')
           pass('README 体积表的文件数与 git 一致（' + tracked + '）')
         }
       }
+    }
+  }
+}
+
+console.log('\n【6.6】文件树一致：npm 包清单 ↔ 仓库应发文件')
+{
+  // issue #7 第 4 条：三条通道（npm / install.sh / 面板更新）要落到同一份文件树。
+  // 这里机械核 npm 包：npm pack --dry-run 的实际清单，必须等于仓库里 files 白名单命中的文件
+  // （git ls-files + 未跟踪但未忽略的文件），不多不少。
+  let all = []
+  try {
+    all = [
+      ...execSync('git ls-files', { cwd: ROOT, encoding: 'utf8' }).trim().split('\n'),
+      ...execSync('git ls-files --others --exclude-standard', { cwd: ROOT, encoding: 'utf8' }).trim().split('\n'),
+    ].filter(Boolean)
+  } catch {
+    console.log('    ⚠ 没有 .git 或 git 不可用，跳过文件树核对')
+  }
+  if (all.length) {
+    const pats = Array.isArray(pkg.files) ? pkg.files : []
+    // npm 的 files 否定规则与顺序无关：只要被 `!` 命中就始终排除（不是「后写的覆盖先写的」）
+    const match = (rel, p) => rel === p || rel.startsWith(p.replace(/\/$/, '') + '/')
+    const hit = (rel) => {
+      if (pats.some((raw) => raw.startsWith('!') && match(rel, raw.slice(1)))) return false
+      return pats.some((raw) => !raw.startsWith('!') && match(rel, raw))
+    }
+    const expected = new Set(all.filter(hit))
+    expected.add('package.json')
+    try {
+      const packed = new Set(JSON.parse(execSync('npm pack --dry-run --json', { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))[0].files.map((f) => f.path))
+      const missing = [...expected].filter((x) => !packed.has(x))
+      const extra = [...packed].filter((x) => !expected.has(x))
+      if (missing.length) fail('npm 包缺文件（应发未发）：' + missing.slice(0, 6).join(', ') + (missing.length > 6 ? ' …共 ' + missing.length + ' 个' : ''))
+      if (extra.length) fail('npm 包多出不在 files 白名单的文件：' + extra.slice(0, 6).join(', '))
+      if (!missing.length && !extra.length) pass('npm 包清单与仓库应发文件一致（' + packed.size + ' 个）')
+    } catch (e) {
+      fail('npm pack --dry-run 失败：' + (e && e.message ? e.message : e))
     }
   }
 }

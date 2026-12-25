@@ -21,7 +21,7 @@ import { removeTreeNoFollow } from "./remove-tree.js";
  */
 import fs from "node:fs";
 // 统一版：不再从上游发行包在线更新（会覆盖合并了 dsh-go 后端的版本）。
-const UNIFIED_UPDATE_ERROR = "统一版不做在线更新：请在仓库根目录 git pull 后重跑 sh install.sh --target desktop，再手动重启 DSH。";
+const UNIFIED_UPDATE_ERROR = "统一版不做在线更新：请在仓库根目录 git pull 后重跑 sh install-desktop.sh，再手动重启 DSH。";
 import { requestUpdate } from "./update-http.js";
 import { profileVersions, summarizeProfileUpdates } from "./update-targets.js";
 import { currentHost, resolveProfile } from "./instance.js";
@@ -548,7 +548,7 @@ async function verifyAtomRelease(item) {
   return listed ? item : null;
 }
 
-/** 本 fork 的正式发行包列表（GitHub Releases：tgz + SHA256SUMS）。 */
+/** 正式发行包须有校验清单或由 GitHub 提供的 SHA256。 */
 export async function listForkReleases({ fresh = false, services = {} } = {}) {
   const now = Date.now();
   if (!fresh && forkCache.at && now - forkCache.at < FORK_CACHE_TTL) {
@@ -958,10 +958,19 @@ export async function installForkRelease({ ref = "", channel = "stable", pin, re
     try {
       // Network and integrity failures must not start an installation or rollback.
       const prepared = await (services.prepareRelease || prepareRelease)(manager, release);
-      // 写入前必须先有快照：Maintenance.backup() 存在就用它，备份失败即中止本次安装。
-      if (typeof manager.backup === "function") backup = await manager.backup("before-release-update");
-      const installed = services.installRelease ? await services.installRelease(manager, release, prepared) : await manager.install(prepared);
-      if (profileVersions([site], release.version)[0].version !== release.version) throw Error("安装后版本验证失败");
+      const verifyTarget = () => {
+        if (profileVersions([site], release.version)[0].version !== release.version) throw Error("安装后版本验证失败");
+      };
+      let installed;
+      if (!services.installRelease && manager instanceof Maintenance) {
+        // One locked snapshot and recovery boundary, including verification of
+        // the selected site. A second reinstall could overwrite restored data.
+        installed = await manager.install(prepared, {reason:"before-release-update", version:release.version, verifyTarget});
+      } else {
+        if (typeof manager.backup === "function") backup = await manager.backup("before-release-update");
+        installed = services.installRelease ? await services.installRelease(manager, release, prepared) : await manager.install(prepared);
+        verifyTarget();
+      }
       results.push({
         profile: site.profile,
         dir: site.dir,
@@ -974,7 +983,7 @@ export async function installForkRelease({ ref = "", channel = "stable", pin, re
         restart_required: Boolean(installed && installed.restart_required),
       });
     } catch (e) {
-      let rollback = "";
+      let rollback = e?.recovery || "";
       if (backup && e?.code !== "DSH_CLI_PREFLIGHT" && typeof manager.rollback === "function") {
         try {
           await manager.rollback(backup.id);
@@ -983,8 +992,8 @@ export async function installForkRelease({ ref = "", channel = "stable", pin, re
           rollback = `回滚失败：${message(err)}`;
         }
       }
-      errors.push(`${site.profile}: ${message(e)}${rollback ? `（${rollback}）` : ""}`);
-      results.push({ profile: site.profile, dir: site.dir, ok: false, error: message(e), rollback });
+      errors.push(`${site.profile}: ${message(e)}${rollback && !e?.recovery ? `（${rollback}）` : ""}`);
+      results.push({ profile: site.profile, dir: site.dir, ok: false, error: message(e), rollback, backupId: e?.backupId || backup?.id || "" });
     }
   }
 

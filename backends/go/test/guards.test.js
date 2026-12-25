@@ -7,8 +7,11 @@ import os from 'node:os'
 import { apply, restore } from '../patches/lib/core.mjs'
 import {
   missingBackupFiles, countPatchTraces, hasPatchTraces,
-  findReusableBackup, pruneOtherBackups, patchRevert,
+  findReusableBackup, pruneOtherBackups, patchRevert, backupCoversAll,
 } from '../lib/ops.js'
+
+// 隔离仓库根（默认会扫 repo 根的 backup-*）
+process.env.DSH_PURGE_REPO_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'purge-guards-repo-'))
 
 /** 造一个最小引擎：一个包里一个可替换的文件。 */
 function fakeEngine() {
@@ -28,7 +31,7 @@ function fakeHome() {
 
 test('restore：App 版本变了不拒绝还原（只警告）', () => {
   // 守「App 更新后补丁层死锁」：restore 曾因 appMismatch 直接 return，
-  // 而面板「一键注入」必经一次 restore 还原，于是补丁打不上、还原也撤不掉。
+  // 而面板「一键开启」必经一次 restore 还原，于是补丁打不上、还原也撤不掉。
   const root = fakeEngine()
   const backupDir = path.join(root, 'bk')
   apply(root, {
@@ -127,6 +130,17 @@ test('findReusableBackup：备份缺一个当前目标文件就不复用', () =>
   assert.ok(findReusableBackup(home, version), '不传 requiredRels 时不该硬拦')
 })
 
+test('backupCoversAll：新备份没覆盖全部目标文件时返回 false', () => {
+  // 守「新备份不完整也 prune 旧备份」：0.8.1 → 0.9.6 更新时新备份只 45 个文件、目标 47 个，
+  // 旧备份被删之后重启就卡在「引擎里还留着上次打的补丁」。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purge-cover-'))
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ files: ['a.js', { rel: 'b.js' }] }))
+  assert.equal(backupCoversAll(dir, new Set(['a.js', 'b.js'])), true)
+  assert.equal(backupCoversAll(dir, new Set(['a.js', 'c.js'])), false)
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'purge-cover2-'))
+  assert.equal(backupCoversAll(empty, new Set(['a.js'])), false, '读不到 manifest 当没覆盖')
+})
+
 test('pruneOtherBackups：keepDir 不在备份根下时一份都不删', () => {
   // 守「跨目录 --backup 把 home 旧备份全清光」。
   const home = fakeHome()
@@ -173,7 +187,7 @@ test('patchRevert：还原后引擎还有残留时不能报成功', () => {
     engine: { version: "0.2.2-rc.1" },
     files: [{ rel: "dsh-alpha/lib/index.js", hash: "h" }],
   }))
-  const r = patchRevert(home, { root })
+  const r = patchRevert(home, { root, repoRoot: home + '/no-repo' })
   // 不管它最后选的是哪份，只要引擎还带痕迹就不能 ok
   if (r.ok) {
     assert.equal(countPatchTraces(root), 0, "报了 ok 就必须真的撤干净")

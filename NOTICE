@@ -3,12 +3,12 @@ DSH Purge 统一版（dsh-purge-community unified）
 
 本仓库合并了两个上游项目的后端，按运行宿主自动选择：
 
-1. 桌面 / Web 后端：dsh-purge-community 1.8.14
+1. 桌面 / Web 后端：dsh-purge-community 1.8.24
    https://github.com/kingcharleslzy-ai/dsh-purge
    许可证：MIT（见 backends/desktop/LICENSE；本仓库整体以 AGPL-3.0 分发）
    作者与贡献者：小杨 / YuJunZhiXue（原 dsh-purge 作者）、kingcharleslzy-ai 及社区贡献者
 
-2. dsh-go 后端：dsh-go-purge 0.9.2（项目 dsh-purge-go）
+2. dsh-go 后端：dsh-go-purge 0.9.9（项目 dsh-purge-go）
    https://github.com/NANA7MI0/dsh-purge-go
    许可证：AGPL-3.0
    作者：NANA7MI0

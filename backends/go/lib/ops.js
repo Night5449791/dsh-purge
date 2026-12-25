@@ -1,16 +1,21 @@
 // 动作层：面板、命令、工具三处共用同一套实现，避免三份行为分叉。
-import { readFileSync } from 'node:fs'
+import { readFileSync, cpSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { autoReapplyFile } from './autoreapply.js'
 import { backupFile, injectPath, fileBytes } from './home.js'
-import { readState, setEnabled, setVariant, setModelVariant } from './state.js'
+import { readState, writeState, setEnabled, setVariant, setModelVariant } from './state.js'
 import { seedInject, writeInject, normalizeText, sanitizeName, listVariants, defaultPromptText } from './prompt.js'
 import { loadCategories, applyCategories, addCategory, removeCategory, setCategoryEnabled, resetOverlay } from './categories.js'
 import { apply as patchApplyCore, restore as patchRestoreCore, detectRoot, probe, engineVersion, SUPPORTED_ENGINES } from '../patches/lib/core.mjs'
-import { existsSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve as resolvePath } from 'node:path'
+import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** 插件仓库根（lib/ 的上一级）。用来找 install-go.sh 留下的旧备份。 */
-const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+// 仓库根。测试可以用 DSH_PURGE_REPO_ROOT 指到临时目录（不碰真实仓库根）
+function repoRootOf() {
+  return process.env.DSH_PURGE_REPO_ROOT || dirname(dirname(fileURLToPath(import.meta.url)))
+}
 
 /** 正文硬上限（字符）：防止一次误粘贴把组装撑爆。 */
 export const MAX_PROMPT_CHARS = 200_000
@@ -158,7 +163,7 @@ export function enginePatched(root) {
     //
     // 为什么排除 reverse：#2/#3 这类补丁的作用是「把文案改回官方说法」，原版引擎天然满足，
     // 于是在完全没打过补丁的引擎上它们也是 applied。不排除的话，干净引擎会被一路判成脏，
-    // 一键注入直接拒绝。
+    // 一键开启直接拒绝。
     //
     // 为什么不算 partial：干净引擎上 partial 有 26 条（补丁表里写了多套引擎版本的写法，
     // 本机只有其中一套，剩下的目标不存在），它不是「被打过」的信号。真正的脏是 applied。
@@ -191,6 +196,7 @@ export function findReusableBackup(home, currentVersion, opts = {}) {
   // 一份 41 文件的旧备份看着像样，但补丁目标后来涨到 47 个，缺的那 6 个不会被还原，
   // 还原完引擎就停在「一半原始一半补丁」的混合态。2026-11-23 实测过这条。
   const required = opts.requiredRels instanceof Set ? opts.requiredRels : null
+  const repoRoot = opts.repoRoot || repoRootOf()
   const found = []
   const push = (dir) => {
     let m = null
@@ -208,6 +214,8 @@ export function findReusableBackup(home, currentVersion, opts = {}) {
     // 越滚越脏，restore 报 restored:47 errors:0 却什么都没还原回去。
     // 检查成本低（扫几十个文件），但能挡住这一类自传染。
     if (backupHasPatchTraces(dir)) return
+    // 缺文件的备份不复用：该退到副备份，而不是拿缺文件的当可用
+    if (missingBackupFiles(dir).length > 0) return
     // 覆盖率：备份必须包含当前全部补丁目标文件，缺一个都不行。
     // 缺了就意味着那几个文件不会被还原，它们会保持「已打补丁」的状态，
     // 而其余文件回到原始态——引擎停在混合态，比不还原更危险。
@@ -222,13 +230,23 @@ export function findReusableBackup(home, currentVersion, opts = {}) {
   const base = patchBackupRoot(home)
   try { for (const n of readdirSync(base)) push(join(base, n)) } catch { /* 目录还不存在 */ }
   try {
-    for (const n of readdirSync(REPO_ROOT)) {
-      if (/^backup-/.test(n)) push(join(REPO_ROOT, n))
+    for (const n of readdirSync(repoRoot)) {
+      if (/^backup-/.test(n)) push(join(repoRoot, n))
     }
   } catch { /* 读不到仓库目录 */ }
   if (!found.length) return null
   found.sort((a, b) => String(a.at).localeCompare(String(b.at)))
   return found[0]
+}
+
+/** 备份 manifest 里记的文件是否覆盖了给定全部相对路径。读不到 manifest 当不覆盖。 */
+export function backupCoversAll(dir, requiredRels) {
+  try {
+    const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+    const have = new Set((m.files || []).map((f) => (typeof f === 'string' ? f : f && f.rel)).filter(Boolean))
+    for (const rel of requiredRels) if (!have.has(rel)) return false
+    return true
+  } catch { return false }
 }
 
 /** 删掉除 keepDir 之外的所有备份目录。只在新备份写成之后调。 */
@@ -254,7 +272,134 @@ export function pruneOtherBackups(home, keepDir) {
 /**
  * 应用补丁。返回真实结果：errors 非空就是失败，调用方据实显示。不吞错、不猜成功。
  */
+/** 补丁写锁：同一 home 同一时刻只允许一个 patchApply（后台自动重打 ↔ 面板「一键开启」会同时来）。 */
+function acquirePatchLock(home) {
+  const dir = join(home, 'dsh-purge')
+  const file = join(dir, 'patch.lock')
+  try { mkdirSync(dir, { recursive: true }) } catch { /* 目录建不了就继续，下面兜底 */ }
+  const token = Date.now() + ':' + process.pid + ':' + Math.random().toString(36).slice(2, 8)
+  const body = JSON.stringify({ pid: process.pid, at: new Date().toISOString(), token })
+  for (let i = 0; i < 3; i++) {
+    // 先把内容写进临时文件，再用 link 原子地挂成 patch.lock：
+    // 锁一出现内容就是完整的（先建后写的空文件会被别人读成「损坏」当场删掉）。
+    const tmp = file + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 8) + '.tmp'
+    let linked = false
+    try {
+      writeFileSync(tmp, body)
+      try {
+        linkSync(tmp, file)
+        linked = true
+      } catch (e) {
+        if (e?.code !== 'EEXIST') {
+          // 写不了锁文件（权限/只读盘/不支持硬链接）：不因为锁把补丁拦死，照常走
+          return { ok: true, file: '', token: '' }
+        }
+      }
+    } catch {
+      // 连临时文件都写不了（磁盘满等）：同样不拦补丁
+      return { ok: true, file: '', token: '' }
+    } finally {
+      try { rmSync(tmp, { force: true }) } catch { /* 临时文件删不掉不影响 */ }
+    }
+    if (linked) return { ok: true, file, token }
+    // EEXIST：判是不是陈旧锁。不按时间过期判死——补丁本身可能跑超过 5 分钟，
+    // 把活进程手里的锁删掉等于没锁；只有 pid 真的不在了（ESRCH）才回收。
+    let raw1 = ''
+    try { raw1 = readFileSync(file, 'utf8') } catch { raw1 = '' }
+    let cur = null
+    try { cur = JSON.parse(raw1) } catch { cur = null }
+    let stale = false
+    if (!cur || !cur.pid) stale = true
+    else {
+      let alive = true
+      try { process.kill(cur.pid, 0) } catch (e) {
+        // 只有「进程不存在」才算死了；权限不足（EPERM）说明进程还在
+        if (e?.code === 'ESRCH') alive = false
+      }
+      stale = !alive
+    }
+    if (!stale) return { ok: false, file }
+    // 回收：不能「读一遍确认没变就 rm」——两步之间别人可能已经换上新锁、被这一下删掉。
+    // 改成 rename 原子地把 file 挪走（只有一个进程能挪成功），再核对挪走的是不是刚才那把陈旧锁：
+    //   · 是 → 删掉，回去重新抢；
+    //   · 不是（别人抢先换了新锁）→ 原样放回，并报 busy。
+    const reap = file + '.reap.' + process.pid + '.' + Math.random().toString(36).slice(2, 8)
+    try {
+      renameSync(file, reap)
+    } catch {
+      continue // 别人先挪走了 / 文件已不在：重来一轮
+    }
+    let got = null
+    try { got = readFileSync(reap, 'utf8') } catch { got = null }
+    if (got === raw1) {
+      try { rmSync(reap, { force: true }) } catch { /* 删不掉也不影响重抢 */ }
+      continue
+    }
+    // 挪走的是别人的新锁：用 link 放回——目标已存在时 link 会失败（EEXIST），不会像 rename 那样
+    // 直接把别人刚拿到的新锁覆盖掉。放回后删掉 reap 这个多余的名字（file 还在，同一个 inode）。
+    try { linkSync(reap, file) } catch { /* file 已有新锁：不覆盖，留着它 */ }
+    try { rmSync(reap, { force: true }) } catch { /* 删不掉不影响 */ }
+    return { ok: false, file }
+  }
+  return { ok: false, file }
+}
+
+function releasePatchLock(lock) {
+  if (!lock?.ok || !lock.file) return
+  try {
+    const cur = JSON.parse(readFileSync(lock.file, 'utf8'))
+    if (cur?.token === lock.token) rmSync(lock.file, { force: true })
+  } catch { /* 锁文件没了/读不了都不影响 */ }
+}
+
+/**
+ * 操作审计流水：<home>/dsh-purge/ops-audit.jsonl，一次 apply / revert 写一行（含 busy、自动重打、CLI、更新收尾）。
+ * 只记事实，不参与任何逻辑；写不进去也不影响主流程。
+ */
+export function appendOpsAudit(home, entry) {
+  try {
+    const dir = join(home, 'dsh-purge')
+    mkdirSync(dir, { recursive: true })
+    appendFileSync(join(dir, 'ops-audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
+  } catch { /* 审计写不进不影响主流程 */ }
+}
+
+function auditEngine(opts) {
+  try { return engineVersion(opts.root || detectRoot()) || '' } catch { return '' }
+}
+
 export function patchApply(home, opts = {}) {
+  const lock = acquirePatchLock(home)
+  if (!lock.ok) {
+    const error = '另一个补丁任务正在进行（后台自动重打或另一处一键开启），等它结束再试。'
+    appendOpsAudit(home, { op: 'apply', ok: false, busy: true, applied: 0, failed: 0, reason: error })
+    return {
+      ok: false, applied: 0, failed: 0, files: [], logs: [],
+      errors: [{ error, busy: true }], reason: error,
+      backupDir: '', rolledBack: false, rollbackFailed: false, rollbackMissed: [],
+      busy: true,
+    }
+  }
+  try {
+    const t0 = Date.now()
+    const r = patchApplyInner(home, opts)
+    appendOpsAudit(home, {
+      op: 'apply', ok: !!r.ok, busy: false,
+      applied: Number(r.applied) || 0, failed: Number(r.failed) || 0,
+      by: String(opts.by || ''), engine: auditEngine(opts), tookMs: Date.now() - t0,
+      backupDir: String(r.backupDir || ''), rolledBack: r.rolledBack === true,
+      rollbackFailed: r.rollbackFailed === true, errors: Array.isArray(r.errors) ? r.errors.length : 0,
+      // 早期返回分支（引擎没适配 / 引擎还有补丁痕迹 / 备份不完整 等）只带 errors 不带 reason，
+      // 以前审计里 reason 是空串，页签只显示「失败」看不到原因。
+      reason: String(r.reason || r.errors?.[0]?.error || '').slice(0, 120),
+    })
+    return r
+  } finally {
+    releasePatchLock(lock)
+  }
+}
+
+function patchApplyInner(home, opts = {}) {
   // 第一件事就挡住 dry：这个函数没有预演语义（面板按钮永远真执行）。
   // 放在后面的话，会先把 probe 扫一遍、甚至走到「引擎还留着补丁」那种更早的
   // 返回分支，报出来的原因跟 dry 无关，排查的人会被带偏。
@@ -300,7 +445,7 @@ export function patchApply(home, opts = {}) {
 
   // ── 短路：引擎已经全打上了，就别再「还原 + 重打」一遍 ──────────
   //
-  // 不加这段的话，用户装好之后每次点「一键注入」都会：还原 47 个文件 → 重打 46 个文件，
+  // 不加这段的话，用户装好之后每次点「一键开启」都会：还原 47 个文件 → 重打 46 个文件，
   // 本机 4.4～5.4 秒、手机上 10～20 秒，而内容字节级一样——白等，还白建一份新备份。
   // 更糟的是它跟文案自相矛盾：嘴上说「无需再打」，手上却把 46 个文件重写了一遍。
   //
@@ -326,13 +471,16 @@ export function patchApply(home, opts = {}) {
   // 「备份都缺文件…请重装引擎包」——同一份状态两个说法。
   const reusableForShort = (() => {
     try {
-      const got = findReusableBackup(home, currentVersion, { requiredRels })
+      const got = findReusableBackup(home, currentVersion, { requiredRels, repoRoot: opts.repoRoot })
       if (!got || !got.dir) return null
       if (missingBackupFiles(got.dir).length > 0) return null
       return got
     } catch { return null }
   })()
   if (reallyDone && reusableForShort && opts.force !== true) {
+    // 短路出口（补丁已全打上）：手动「一键开启」走到这里也要清掉旧的自动重打结果
+    try { rmSync(autoReapplyFile(home), { force: true }) } catch { /* 删不掉不影响 */ }
+    try { writeState(home, { lastPatchAt: new Date().toISOString(), patchRevertByUser: false, lastPatchCount: enginePatched(root).ids.length }) } catch { /* 状态写不进不影响 */ }
     return {
       ok: true,
       applied: 0,
@@ -349,7 +497,7 @@ export function patchApply(home, opts = {}) {
     }
   }
 
-  const reusable = findReusableBackup(home, currentVersion, { requiredRels })
+  const reusable = findReusableBackup(home, currentVersion, { requiredRels, repoRoot: opts.repoRoot })
   let backupDir = reusable?.dir || ''
   // 先还原再重打会把 reusable 这条路径改成「新建」，所以不能是 const
   let isNew = !backupDir
@@ -357,12 +505,12 @@ export function patchApply(home, opts = {}) {
   //
   // 有痕迹说明当前文件已经被改过，这时候备份下来的是「打过补丁」的状态，
   // 以后拿它还原等于什么都没撤——比没有备份更糟，因为它看起来能还原。
-  // 典型场景：App 更新换了引擎、旧备份作废，用户直接点「一键注入」。
+  // 典型场景：App 更新换了引擎、旧备份作废，用户直接点「一键开启」。
   // 判据用 probe 结果，不用哨兵串——27/87 条补丁不留标记，靠串会漏判（见 enginePatched 的注释）
   if (isNew && enginePatched(root).ids.length > 0) {
     return {
       ok: false, applied: 0, failed: 0, files: [], logs: [],
-      errors: [{ error: '引擎里还留着上次打的补丁，现在备份会把「已打补丁」的状态存成原始状态。先重装引擎包（见 README 第 6 章），再点一键注入。' }],
+      errors: [{ error: '引擎里还留着上次打的补丁，现在备份会把「已打补丁」的状态存成原始状态。先重装引擎包（见 README 第 6 章），再点一键开启。' }],
       backupDir: '', rolledBack: false, rollbackFailed: false, rollbackMissed: [],
     }
   }
@@ -465,7 +613,12 @@ export function patchApply(home, opts = {}) {
     }
   }
   if (isNew && report.backupDir && existsSync(join(report.backupDir, 'manifest.json'))) {
-    pruneOtherBackups(home, report.backupDir)
+    // 新备份得先覆盖当前全部补丁目标文件，才有资格删旧备份——
+    // 备份少文件时还原不完整（缺的那几个一直留着补丁态），旧备份再一删就再也没有完整凭据。
+    // 0.8.1 → 0.9.6 实测：新备份 45 个文件、当前目标 47 个，旧备份被 prune 后卡在「引擎留着补丁痕迹」。
+    if (backupCoversAll(report.backupDir, requiredRels)) pruneOtherBackups(home, report.backupDir)
+    // 副备份：仓库根 backup-<主名>-m（主备份被删/被污染时由 patchRevert 兜底）
+    mirrorBackup(report.backupDir, opts.repoRoot || repoRootOf())
   }
   // ok 的判据：没有 error，且不是「回滚了」的状态
   const rolledBack = report.rolledBack === true
@@ -481,12 +634,22 @@ export function patchApply(home, opts = {}) {
     reason = '校验未通过，已全部回滚'
   }
   // 目标文件整个不见了的补丁：要单独报出来。
-  // 不报的话，这种引擎上点「一键注入」就是静默空转——applied=0、logs 只有
+  // 不报的话，这种引擎上点「一键开启」就是静默空转——applied=0、logs 只有
   // "nothing to apply"，用户完全不知道是打满了还是引擎缺文件。
   const missingFiles = Array.isArray(report.missingFiles) ? report.missingFiles : []
   if (!reason && missingFiles.length && report.applied === 0) {
     reason = `有 ${missingFiles.length} 条补丁的目标文件在引擎里不存在（如 ${missingFiles[0].name || missingFiles[0].id}）。`
       + '重装引擎包可以恢复这些文件。'
+  }
+  if (ok && Number(report.applied) > 0) {
+    // 重打成功（手动「一键开启」或自动重打的后台脚本都走这里）：旧的自动重打结果不再有意义
+    try { rmSync(autoReapplyFile(home), { force: true }) } catch { /* 删不掉不影响 */ }
+    // 只有真打上了补丁（applied > 0）才动 auto-reapply.json / 记 lastPatchAt：
+    // 目标文件全缺 / 一条没打上也返回 ok:true——这时删掉 auto-reapply.json 会让下次启动
+    // 又看到「有 lastPatchAt、补丁数不够」而再起一轮自动重打，变成每次启动空转。
+    try {
+      writeState(home, { lastPatchAt: new Date().toISOString(), patchRevertByUser: false, lastPatchCount: enginePatched(root).ids.length })
+    } catch { /* 状态写不进不影响 */ }
   }
   return {
     ok,
@@ -515,7 +678,175 @@ function firstReason(errors) {
  * 还原补丁：找最近一次备份目录，跑 restore。
  * 没有备份时明确报错，不假装成功。
  */
+export function listPatchBackups(home, opts = {}) {
+  const rootNow = opts.root || detectRoot()
+  const nowVer = engineVersion(rootNow)
+  // 当前全部补丁目标的相对路径（和 patchRevert 里的 coverage 用同一套）
+  const needRels = new Set()
+  try {
+    for (const row of probe(rootNow)) {
+      for (const f of row.files || []) {
+        try { needRels.add(relative(rootNow, f)) } catch { /* 跳过 */ }
+      }
+    }
+  } catch { /* 扫不到就不查覆盖 */ }
+  const full = needRels.size
+  const coverOf = (dir) => {
+    try {
+      const rels = (JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).files || [])
+        .map((f) => (typeof f === 'string' ? f : f && f.rel)).filter(Boolean)
+      if (!full) return rels.length
+      let hit = 0
+      for (const rel of rels) if (needRels.has(rel)) hit += 1
+      return hit
+    } catch { return 0 }
+  }
+  const list = []
+  const push = (dir, name, src) => {
+    let m = null
+    try { m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) } catch { return }
+    if (!m) return
+    const at = typeof m.at === 'string' ? m.at : ''
+    const engine = (m.engine && m.engine.version) || ''
+    const files = (m.files || []).length
+    const why = []
+    try { if (!statSync(join(dir, 'files')).isDirectory()) why.push('缺 files/') } catch { why.push('缺 files/') }
+    if (!why.length && missingBackupFiles(dir).length) why.push('备份里缺文件')
+    if (nowVer && engine && engine !== nowVer) why.push(`引擎版本不符（备份是 ${engine}）`)
+    if (!why.length && backupHasPatchTraces(dir)) why.push('带补丁痕迹（脏备份）')
+    if (!why.length && backupBadHash(dir).length) why.push('备份文件被改坏（哈希不符）')
+    if (!why.length && full) {
+      const hit = coverOf(dir)
+      if (hit < full) why.push(`覆盖不全（${hit}/${full}）`)
+    }
+    list.push({ name, dir, at, engine, files, usable: why.length === 0, why: why.join('；'), src })
+  }
+  const base = patchBackupRoot(home)
+  try { for (const n of readdirSync(base)) push(join(base, n), n, 'primary') } catch { /* 目录不存在 */ }
+  const repoRoot = opts.repoRoot || repoRootOf()
+  try {
+    for (const n of readdirSync(repoRoot)) if (/^backup-/.test(n)) push(join(repoRoot, n), n.replace(/^backup-/, ''), 'secondary')
+  } catch { /* 读不到仓库目录 */ }
+  list.sort((a, b) => String(b.at).localeCompare(String(a.at)))
+  return { ok: true, current: nowVer, list }
+}
+/**
+ * 副备份：把主备份（home 的 patch-backup/<stamp>）原样复制到仓库根 backup-<stamp>-m。
+ * 主备份被删/被污染时，patchRevert 会退到这份上用。只留最新一份副备份：
+ * 清掉仓库根里旧的 *-m（历史上不带 -m 的 backup-* 不动）。
+ */
+export function mirrorBackup(dir, repoRoot) {
+  try {
+    const name = basename(dir)
+    const dst = join(repoRoot, `backup-${name}-m`)
+    rmSync(dst, { recursive: true, force: true })
+    cpSync(dir, dst, { recursive: true })
+    try {
+      for (const n of readdirSync(repoRoot)) {
+        if (n === `backup-${name}-m`) continue
+        if (!/^backup-.*-m$/.test(n)) continue
+        try { rmSync(join(repoRoot, n), { recursive: true, force: true }) } catch { /* 删不掉不影响 */ }
+      }
+    } catch { /* 读不到仓库目录 */ }
+  } catch { /* 副备份失败不影响主流程 */ }
+}
+
+/** manifest 里记的 sha256 与 files/ 现在的内容对不上的文件（备份被改坏/截断）。空 = 完好。 */
+export function backupBadHash(dir) {
+  let m = null
+  try { m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) } catch { return [] }
+  const bad = []
+  for (const f of (m.files || [])) {
+    if (!f || typeof f !== 'object' || !f.rel || !f.sha256) continue
+    try {
+      const buf = readFileSync(join(dir, 'files', f.rel))
+      if (createHash('sha256').update(buf).digest('hex') !== f.sha256) bad.push(f.rel)
+    } catch { bad.push(f.rel) }
+  }
+  return bad
+}
+
+/**
+ * 有没有一份「还原时真能用」的备份。
+ *
+ * 和 patchRevert 的候选检查同口径，但不能只看 findReusableBackup 返回的最早那份：
+ * patchRevert 会遍历全部候选（主备份 home/patch-backup 与仓库根 backup-* 副备份），
+ * 跳过缺文件 / 带补丁痕迹 / 覆盖不全 / sha256 对不上的，继续找下一份。
+ * 只看一份的话，「主备份坏了、副备份完好」会被误判成卡死。
+ * 版本优先级的规则也照 patchRevert：有同版本的候选就只在同版本里找；
+ * 一份同版本的都没有，才退到没记版本的老备份；记了别的版本的不用。
+ */
+export function hasUsableBackup(home, currentVersion, opts = {}) {
+  if (!currentVersion) return false
+  const required = opts.requiredRels instanceof Set ? opts.requiredRels : new Set()
+  const repoRoot = opts.repoRoot || repoRootOf()
+  const dirs = []
+  try { const base = patchBackupRoot(home); for (const n of readdirSync(base)) dirs.push(join(base, n)) } catch { /* 没有主备份目录 */ }
+  try { for (const n of readdirSync(repoRoot)) if (/^backup-/.test(n)) dirs.push(join(repoRoot, n)) } catch { /* 读不到仓库目录 */ }
+  const exact = []
+  const unknown = []
+  for (const dir of dirs) {
+    try {
+      if (!statSync(join(dir, 'files')).isDirectory()) continue
+      const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+      if (!m) continue
+      const ver = m.engine?.version ?? null
+      if (ver && ver !== currentVersion) continue
+      // 和 patchRevert 同一个顺序：先剔除缺文件的候选，再按版本分组（
+      // 缺文件的同版本备份不挡无版本的老备份——patchRevert 也会跳过它继续找）。
+      if (missingBackupFiles(dir).length > 0) continue
+      if (ver === currentVersion) exact.push(dir)
+      else unknown.push(dir)
+    } catch { /* 不是备份目录 */ }
+  }
+  const group = exact.length ? exact : unknown
+  for (const dir of group) {
+    try {
+      const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+      if (backupHasPatchTraces(dir)) continue
+      if (required.size > 0) {
+        const have = new Set((m.files || []).map((f) => (typeof f === 'string' ? f : f && f.rel)).filter(Boolean))
+        let miss = 0
+        for (const rel of required) if (!have.has(rel)) miss += 1
+        if (miss > 0) continue
+      }
+      if (backupBadHash(dir).length > 0) continue
+      return true
+    } catch { /* 这份不行，看下一份 */ }
+  }
+  return false
+}
+
 export function patchRevert(home, opts = {}) {
+  // 和 patchApply 同一把锁：还原也会写引擎文件和备份目录，不能被后台自动重打 / 另一处「一键开启」同时写。
+  const lock = acquirePatchLock(home)
+  if (!lock.ok) {
+    const error = '另一个补丁任务正在进行（后台自动重打或另一处一键开启），等它结束再试。'
+    appendOpsAudit(home, { op: 'revert', ok: false, busy: true, restored: 0, reason: error })
+    return {
+      ok: false, restored: 0, errors: [{ error, busy: true }], warnings: [],
+      backupDir: '', rootMismatch: false, hasManifest: false, reason: error, busy: true,
+    }
+  }
+  try {
+    const t0 = Date.now()
+    const r = patchRevertInner(home, opts)
+    appendOpsAudit(home, {
+      op: 'revert', ok: !!r.ok, busy: false,
+      restored: Number(r.restored) || 0,
+      by: String(opts.by || ''), engine: auditEngine(opts), tookMs: Date.now() - t0,
+      backupDir: String(r.backupDir || ''), errors: Array.isArray(r.errors) ? r.errors.length : 0,
+      // 早期返回分支（引擎没适配 / 引擎还有补丁痕迹 / 备份不完整 等）只带 errors 不带 reason，
+      // 以前审计里 reason 是空串，页签只显示「失败」看不到原因。
+      reason: String(r.reason || r.errors?.[0]?.error || '').slice(0, 120),
+    })
+    return r
+  } finally {
+    releasePatchLock(lock)
+  }
+}
+
+function patchRevertInner(home, opts = {}) {
   // 两个来源都要看：
   //   ① 插件自己「应用补丁」时建的 <home>/dsh-purge/patch-backup/<stamp>/
   //   ② install-go.sh 用 CLI 打补丁时留在仓库目录的 backup-<stamp>/
@@ -528,20 +859,20 @@ export function patchRevert(home, opts = {}) {
   if (existsSync(base)) {
     for (const n of readdirSync(base)) {
       try {
-        if (statSync(join(base, n, 'files')).isDirectory()) candidates.push({ name: n, dir: join(base, n) })
+        if (statSync(join(base, n, 'files')).isDirectory()) candidates.push({ name: n, dir: join(base, n), src: 'primary' })
       } catch {
         /* 不是备份目录 */
       }
     }
   }
   // repoRoot 可注入（测试用）：真机上仓库目录里的 backup-* 会干扰「只有脏备份」这类场景。
-  const repoRoot = opts.repoRoot || REPO_ROOT
+  const repoRoot = opts.repoRoot || repoRootOf()
   try {
     for (const n of readdirSync(repoRoot)) {
       if (!/^backup-/.test(n)) continue
       const dir = join(repoRoot, n)
       try {
-        if (statSync(join(dir, 'files')).isDirectory()) candidates.push({ name: n.replace(/^backup-/, ''), dir })
+        if (statSync(join(dir, 'files')).isDirectory()) candidates.push({ name: n.replace(/^backup-/, ''), dir, src: 'secondary' })
       } catch {
         /* 跳过 */
       }
@@ -582,27 +913,52 @@ export function patchRevert(home, opts = {}) {
     }
   }
   candidates = complete
-  for (const c of candidates) c.ver = engineOf(c)
-  // 三级优先，别把「无版本」和「同版本」平权：
-  //   ① 引擎版本完全一致 —— 最可信，原始文件就是这版引擎的；
-  //   ② 没有记版本的老备份 —— 不确定，但总比没有强；
-  //   ③ 记了版本但对不上 —— 最后才用，交给 restore 报原因。
-  // 实测（第七轮）：平权的时候一份无版本老备份靠「覆盖率更高」压过了同版本备份，
-  // 被选中并把旧文件写回了新引擎，只留一条 warning——那等于用错的文件覆盖对的。
-  const exact = candidates.filter((c) => c.ver && nowVer && c.ver === nowVer)
-  const unknown = candidates.filter((c) => !c.ver)
-  const mismatch = candidates.filter((c) => c.ver && (!nowVer || c.ver !== nowVer))
-  if (exact.length) candidates = exact
-  else if (unknown.length) candidates = unknown
-  else {
-    // 跨版本直接拒绝：拿旧版本引擎的原始文件写回新引擎，比不还原更危险。
-    // 这里不再「最后用、交给 restore 报原因」——那样用户会以为点了还原、实际什么都没撤干净。
-    const vers = [...new Set(mismatch.map((c) => c.ver || '未知'))].join(' / ')
-    const why = `备份是引擎 ${vers} 打的，当前是 ${nowVer || '未知'}，跨版本不还原`
-    return {
-      ok: false, restored: 0, backupDir: '', reason: why,
-      errors: [{ error: why + '。请重装引擎包，或找同版本的备份。' }],
-      warnings: [], rootMismatch: false, hasManifest: true,
+  // 指定某一份快照（/purge restore <名字>）：先按名字定位，再单独做版本校验。
+  // 不走下面「有同版本就只留同版本」的分级——那样点名一份无版本老备份会被丢掉，
+  // 出现 /purge snapshots 说可用、restore 却说没有的矛盾。
+  if (opts.backup) {
+    const want = String(opts.backup)
+    candidates = candidates.filter((c) => c.name === want)
+    if (!candidates.length) {
+      return {
+        ok: false, restored: 0, backupDir: '', reason: '',
+        errors: [{ error: `没有这个快照：${want}（/purge snapshots 看清单）` }],
+        warnings: [], rootMismatch: false, hasManifest: true,
+      }
+    }
+    const c0 = candidates[0]
+    c0.ver = engineOf(c0)
+    if (c0.ver && nowVer && c0.ver !== nowVer) {
+      const why = `快照是引擎 ${c0.ver} 打的，当前是 ${nowVer}，跨版本不还原`
+      return {
+        ok: false, restored: 0, backupDir: '', reason: why,
+        errors: [{ error: why }],
+        warnings: [], rootMismatch: false, hasManifest: true,
+      }
+    }
+  } else {
+    for (const c of candidates) c.ver = engineOf(c)
+    // 三级优先，别把「无版本」和「同版本」平权：
+    //   ① 引擎版本完全一致 —— 最可信，原始文件就是这版引擎的；
+    //   ② 没有记版本的老备份 —— 不确定，但总比没有强；
+    //   ③ 记了版本但对不上 —— 最后才用，交给 restore 报原因。
+    // 实测（第七轮）：平权的时候一份无版本老备份靠「覆盖率更高」压过了同版本备份，
+    // 被选中并把旧文件写回了新引擎，只留一条 warning——那等于用错的文件覆盖对的。
+    const exact = candidates.filter((c) => c.ver && nowVer && c.ver === nowVer)
+    const unknown = candidates.filter((c) => !c.ver)
+    const mismatch = candidates.filter((c) => c.ver && (!nowVer || c.ver !== nowVer))
+    if (exact.length) candidates = exact
+    else if (unknown.length) candidates = unknown
+    else {
+      // 跨版本直接拒绝：拿旧版本引擎的原始文件写回新引擎，比不还原更危险。
+      // 这里不再「最后用、交给 restore 报原因」——那样用户会以为点了还原、实际什么都没撤干净。
+      const vers = [...new Set(mismatch.map((c) => c.ver || '未知'))].join(' / ')
+      const why = `备份是引擎 ${vers} 打的，当前是 ${nowVer || '未知'}，跨版本不还原`
+      return {
+        ok: false, restored: 0, backupDir: '', reason: why,
+        errors: [{ error: why + '。请重装引擎包，或找同版本的备份。' }],
+        warnings: [], rootMismatch: false, hasManifest: true,
+      }
     }
   }
 
@@ -654,7 +1010,8 @@ export function patchRevert(home, opts = {}) {
   }
   for (const c of candidates) c.cover = coverage(c)
   // 覆盖率高的优先，同覆盖率时取最早的那份——它最接近「一条都没打」的状态。
-  candidates.sort((a, b) => (b.cover - a.cover) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
+  // 覆盖率高的先；覆盖一样时主备份（home）优先，主不可用才轮得到副备份（仓库根）
+  candidates.sort((a, b) => (b.cover - a.cover) || ((a.src === 'primary' ? 0 : 1) - (b.src === 'primary' ? 0 : 1)) || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
 
   // 到这里才做贵的那道检查：逐份扫补丁痕迹，第一个「又干净又覆盖全」的用。
   //
@@ -669,6 +1026,7 @@ export function patchRevert(home, opts = {}) {
   for (const c of candidates) {
     if (backupHasPatchTraces(c.dir)) { why = 'traces'; continue }
     if (full && c.cover < full) { why = 'cover'; continue }
+    if (backupBadHash(c.dir).length) { why = 'hash'; continue }
     oldest = c.dir
     break
   }
@@ -678,7 +1036,9 @@ export function patchRevert(home, opts = {}) {
       errors: [{
         error: why === 'cover'
           ? '找到的备份都不完整（没有一份覆盖当前全部 ' + full + ' 个补丁目标），用它还原会留下半截状态，所以没有动引擎。请重装引擎包。'
-          : '找到的备份都带着补丁痕迹（存的是「已打过补丁」的状态），拿来还原撤不掉任何东西。请重装引擎包。',
+          : why === 'hash'
+            ? '找到的备份文件内容和 manifest 里记的 sha256 对不上（备份被改坏），拿来还原会写出坏文件，所以没有动引擎。请重装引擎包。'
+            : '找到的备份都带着补丁痕迹（存的是「已打过补丁」的状态），拿来还原撤不掉任何东西。请重装引擎包。',
       }],
       warnings: [], rootMismatch: false, hasManifest: true, reason: '',
     }
@@ -732,6 +1092,12 @@ export function patchRevert(home, opts = {}) {
       + '），这几个没有写回引擎，可能是备份被改过或拷坏了。'
       + '其余 ' + report.restored + ' 个文件已经还原，引擎里现在没有补丁残留——破甲已经撤掉了。'
       + '如果之后发现哪里不对，重装引擎包可以彻底回到干净状态（见 README 第 6 章）。'
+  }
+  // 引擎里已经一条补丁不剩且确实写回了文件：用户还原的意图要记住——包括
+  // 「备份里有几个文件内容对不上但其余全还原了（ok=false）」这种，否则下次启动会被自动打回去。
+  if (ok || (residue === 0 && report.restored > 0)) {
+    // 用户手动点过还原（或 revert 成功）：别再自动把补丁打回去
+    try { writeState(home, { patchRevertByUser: true }) } catch { /* 状态写不进不影响 */ }
   }
   return {
     ok,

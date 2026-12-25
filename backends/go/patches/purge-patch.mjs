@@ -20,8 +20,10 @@ import path from "node:path";
 import * as core from "./lib/core.mjs";
 // 面板和 CLI 必须走同一套「先还原再重打」的逻辑，否则两条路行为分叉：
 // 用户点按钮是一个结果，跑 install.sh 是另一个结果，出问题永远查不清。
-import { findReusableBackup, pruneOtherBackups, hasPatchTraces, enginePatched, missingBackupFiles } from "../lib/ops.js";
+import { findReusableBackup, pruneOtherBackups, mirrorBackup, hasPatchTraces, enginePatched, missingBackupFiles, appendOpsAudit, backupCoversAll } from "../lib/ops.js";
+import { fileURLToPath } from "node:url";
 import { dshHome } from "../lib/home.js";
+import { writeState } from "../lib/state.js";
 // 补备份要用它：面板路径（update-worker）和 CLI 必须做同样的事，否则两条路行为分叉。
 import { prepareBackup } from "../lib/prepare.js";
 
@@ -237,11 +239,40 @@ if (cmd === "probe") {
   // applied=0 时 report.backupDir 要么为空（apply 早返回），要么存的是「已还原成原始」
   // 的那份副本——后者是有效快照，这时候清掉别人等于把用户的还原凭据顺手删了。
   if (!has("dry") && report && report.backupDir && report.errors.length === 0 && Number(report.applied) > 0) {
+    // 与面板 patchApply 一致：新备份得先覆盖当前全部补丁目标文件，才有资格删旧备份。
+    // 只靠「有 manifest.json」就 prune，会把完整旧备份删掉、只剩一份还原不全的新备份。
+    let coversAll = false;
     try {
-      pruneOtherBackups(dshHome(), report.backupDir);
+      const requiredRels = new Set();
+      for (const row of core.probe(root)) {
+        for (const f of row.files || []) {
+          try { requiredRels.add(path.relative(root, f)); } catch { /* 跳过 */ }
+        }
+      }
+      coversAll = backupCoversAll(report.backupDir, requiredRels);
+    } catch { coversAll = false; }
+    try {
+      if (coversAll) pruneOtherBackups(dshHome(), report.backupDir);
     } catch {
       /* 清不掉不影响补丁本身 */
     }
+    // 副备份：和面板路径一致——主备份在 home 的 patch-backup 下时，复制一份到仓库根 backup-<主名>-m
+    try {
+      // 先规范化两边：DSH_HOME 可能带尾斜杠/是相对路径，字符串前缀比会漏
+      const absBackup = path.resolve(report.backupDir);
+      const homeBase = path.resolve(dshHome(), "dsh-purge", "patch-backup") + path.sep;
+      if (absBackup.startsWith(homeBase)) {
+        const repoRoot = process.env.DSH_PURGE_REPO_ROOT || path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+        mirrorBackup(absBackup, repoRoot);
+      }
+    } catch {
+      /* 副备份失败不影响主流程 */
+    }
+  }
+  // 记下「确实打上过补丁」：同版本补丁被冲掉时的自动重打靠 state 里的 lastPatchAt 判断，
+  // 只走 install.sh / CLI 的人不点面板，这里不写那功能就对他们不生效。
+  if (!has("dry") && report && report.errors.length === 0 && Number(report.applied) > 0) {
+    try { writeState(dshHome(), { lastPatchAt: new Date().toISOString(), patchRevertByUser: false, lastPatchCount: enginePatched(root).ids.length }); } catch { /* 状态写不进不影响 */ }
   }
   for (const line of report.logs) console.log(line);
   // errors 必须打出来。原来只印 logs，于是「引擎版本没适配」「备份不完整」这类拒绝
@@ -253,6 +284,12 @@ if (cmd === "probe") {
   // kind 优先取 core.apply 给的（engine_unsupported / incomplete_backup），
   // 没给就是 apply_errors；全成功则是 ok。dry 单独标出来，安装脚本据此不把预演当成功。
   const errs = report.errors || [];
+  // --dry 只预演：不写审计（否则预演会进面板「最近操作记录」与 /purge audit，像是真打过）。
+  if (!has("dry")) appendOpsAudit(dshHome(), {
+    by: "cli", op: "apply", ok: errs.length === 0, busy: false,
+    applied: Number(report.applied) || 0, failed: Number(report.failed) || 0,
+    reason: errs.length ? String(errs[0].error || "").slice(0, 120) : "",
+  });
   emit({
     ok: errs.length === 0,
     command: "apply",
@@ -295,6 +332,15 @@ if (cmd === "probe") {
   // 还原也要给结果行：install.sh 的「还原补丁」那条路同样靠它判成败，
   // 少了这行就退回「grep 中文」，改一句提示又走错。
   const rerrs = report.errors || [];
+  appendOpsAudit(dshHome(), {
+    by: "cli", op: "revert", ok: rerrs.length === 0 && Number(report.restored) > 0, busy: false,
+    restored: Number(report.restored) || 0,
+    reason: rerrs.length ? String(rerrs[0].error || "").slice(0, 120) : "",
+  });
+  if (rerrs.length === 0 && Number(report.restored) > 0) {
+    // 命令行还原同样要记「用户手动还原过」，不然下次启动会被自动重打打回去
+    try { writeState(dshHome(), { patchRevertByUser: true }); } catch { /* 状态写不进不影响 */ }
+  }
   emit({
     ok: rerrs.length === 0 && Number(report.restored) > 0,
     command: "restore",

@@ -102,10 +102,10 @@ test("oversized and slow release lists retain both source errors and cannot conf
     const result = await checkUpdate({listVersions:async()=>({
       versions:[], releases:[], error:listing.error, degraded:listing.degraded, stale:listing.stale,
     }), installSites:()=>[], readPublishedVersion:async()=>"1.7.11"});
+    // 统一版禁用在线更新检查，返回统一提示而不是试图确认版本。
     assert.equal(result.ok, false);
-    assert.equal(result.hasUpdate, null);
-    assert.match(result.error, /备用源超时/);
-    assert.equal(result.publishedVersion, "1.7.11");
+    assert.equal(result.hasUpdate, false);
+    assert.match(result.error, /统一版不做在线更新/);
     assert.deepEqual(result.releases, []);
   }
 });

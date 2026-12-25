@@ -67,10 +67,26 @@ export async function runSettleSteps(ctx) {
     }
   }
 
+  // 3/4. 还原旧补丁 + 按新版本规则重打——但设置页关掉「自动重打补丁」（state.autoReapply === false）时
+  // 这两步都不做：只更新插件/引擎，不碰补丁层。否则引擎版本没变（只更新插件）时，
+  // 第 3 步会把已打上的补丁还原掉、第 4 步又跳过不重打，用户只点一次「更新」补丁就全没了。
+  // 读不到 state 按默认开（旧行为）。
+  let autoReapplyOn = true
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(home, 'dsh-purge', 'state.json'), 'utf8'))
+    if (st && st.autoReapply === false) autoReapplyOn = false
+  } catch { /* 读不到按默认开 */ }
+  if (!autoReapplyOn) {
+    log('patch', 'auto-reapply-off')
+  } else {
   // 3. 还原补丁。失败要留下原因——以前在引擎里被 catch 吞掉，用户只看到「N 条待处理」。
   try {
-    const rv = patchRevert(home, { root })
-    if (rv && rv.ok === false) {
+    const rv = patchRevert(home, { root, by: 'settle' })
+    if (rv && rv.busy) {
+      // 另一个补丁任务（后台自动重打 / 面板一键开启）正拿着锁：这一步跳过，
+      // 别把它当成「没还原全」让更新收尾报失败。
+      log('revert', 'busy-skip', {})
+    } else if (rv && rv.ok === false) {
       const why = String(rv.reason || '')
       // 跨版本还原被安全拒绝是预期行为：引擎包更新时补丁已被整体冲掉，
       // 旧备份不该写回新引擎。记成跳过，不算「没还原全」。
@@ -90,8 +106,10 @@ export async function runSettleSteps(ctx) {
 
   // 4. 按新版本的规则重打
   try {
-    const ap = patchApply(home, { root })
-    if (ap && ap.ok === false) {
+    const ap = patchApply(home, { root, by: 'settle' })
+    if (ap && ap.busy) {
+      log('apply', 'busy-skip', {})
+    } else if (ap && ap.ok === false) {
       const errs = (ap.errors || []).map((e) => String(e.error || '')).join(' ')
       // 引擎版本没适配：重打被拒是预期行为（新引擎还没适配），不是「没打全」。
       if (String(ap.kind || '') === 'engine_unsupported' || errs.includes('只适配过')) {
@@ -106,6 +124,7 @@ export async function runSettleSteps(ctx) {
   } catch (error) {
     problems.push('重打补丁失败')
     log('apply', 'failed', { error: String(error && error.message) })
+  }
   }
 
   // 5. 同步原生目录——不同步的话插件跑的还是旧代码，面板也是旧样子

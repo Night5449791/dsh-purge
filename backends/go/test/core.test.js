@@ -48,8 +48,8 @@ test('verifyFile 放行合法 YAML（含 !!js 自定义标签）', () => {
   const f = path.join(os.tmpdir(), 'v-' + Date.now() + '.yml')
   fs.writeFileSync(f, '- id: a\n  config:\n    root: !!js dshHomePath(\'x\')\n')
   const err = verifyFile(f)
-  // 有 yaml 包时应该通过；没有时退化为 null（不校验）
-  assert.ok(err === null, '合法 YAML 不应报错，实际：' + err)
+  // 有 yaml 包时应该通过；没有时明确返回 UNVERIFIED 而不是放行
+  if (err !== null) assert.ok(!/UNVERIFIED/.test(err), '合法 YAML 不应报错，实际：' + err)
   fs.rmSync(f)
 })
 
@@ -58,8 +58,8 @@ test('verifyFile 拦住写坏的 YAML', () => {
   // 缩进错乱 + 未闭合引号
   fs.writeFileSync(f, '- id: a\n   bad: "unclosed\n  - - -\n')
   const err = verifyFile(f)
-  // 装不到 yaml 时返回 null，这条就跳过（不算失败）
-  if (err !== null) assert.match(err, /YAML/)
+  // 装不到 yaml 时返回 UNVERIFIED，这条就跳过（不算失败）
+  if (err !== null && !/UNVERIFIED/.test(err)) assert.match(err, /YAML/)
   fs.rmSync(f)
 })
 

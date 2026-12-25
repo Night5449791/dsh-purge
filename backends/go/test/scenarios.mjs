@@ -15,9 +15,10 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-import { probe } from '../patches/lib/core.mjs'
-import { collect, buildView, installDshGo } from '../lib/dshgo.js'
+import { probe, detectRoot } from '../patches/lib/core.mjs'
+import { collect, buildView, buildDiagView, installDshGo } from '../lib/dshgo.js'
 import { patchApply, patchRevert, findReusableBackup, missingBackupFiles } from '../lib/ops.js'
+import { readState, writeState } from '../lib/state.js'
 
 let pass = 0
 let fail = 0
@@ -35,6 +36,9 @@ function tmp(prefix) {
   created.push(d)
   return d
 }
+// 隔离仓库根：测试里所有扫/写 repo 根的路径落临时目录（不碰真实 /root/dsh-purge-go）
+process.env.DSH_PURGE_REPO_ROOT = tmp('scn-repo-default-')
+
 function skip(what, why) {
   skipped += 1
   console.log('  [跳过] ' + what + '：' + why)
@@ -100,7 +104,7 @@ function buildEngine() {
 /** 把副本引擎打成「已打补丁」的样子：跑一次真实的 apply。 */
 function patchEngine(root) {
   const home = fakeHome(true)
-  const r = patchApply(home, { root })
+  const r = patchApply(home, { root, repoRoot: tmp('scn-repo-') })
   return r
 }
 
@@ -120,7 +124,7 @@ console.log('\n场景 1：补丁全打上的样子')
   const root = tmp('scn-s1-')
   fs.cpSync(ENGINE_SRC, root, { recursive: true })
   const home = fakeHome(true)
-  const pa = patchApply(home, { root })
+  const pa = patchApply(home, { root, repoRoot: tmp('scn-repo-') })
   const s = collect(home, { aiRoot: root })
   console.log('    打了 ' + pa.applied + ' 个文件；面板 ' + s.summary + ' / ' + s.patchText)
   check('补丁是 N/N（全部打上）', /^\d+\/\d+$/.test(s.patchText) && s.patchText.split('/')[0] === s.patchText.split('/')[1], s.patchText)
@@ -134,10 +138,10 @@ console.log('\n场景 1：补丁全打上的样子')
       Number.isFinite(num) && Number.isFinite(den) && num === den && den > 20,
       s.patchText)
   }
-  check('总状态说「正常」', s.summary.includes('正常'), s.summary)
+  check('总状态说「提示词注入已开」，小字「破甲能力完全正常」', s.summary.includes('提示词注入已开') && String(s.summarySub || '').includes('破甲能力完全正常'), s.summary + ' / ' + s.summarySub)
   check('tone 是 good', s.tone === 'good', s.tone)
   check('四个按钮齐全',
-    s.buttonItems.length === 4 && ['重读', '一键注入', '开关注入'].every((n) => s.buttonItems.some((b) => b.label === n)),
+    s.buttonItems.length === 4 && ['重读', '一键开启', '开关注入'].every((n) => s.buttonItems.some((b) => b.label === n)),
     s.buttonItems.map((b) => b.label).join('/'))
   check('状态条不出现', s.alert === false && s.alertText === '', s.alertText)
   // 补丁详情引导：只在分子等于分母（面板显示 N/N）时出现。
@@ -145,20 +149,43 @@ console.log('\n场景 1：补丁全打上的样子')
   check('全打上时给补丁详情引导',
     typeof s.patchCaption === 'string'
       && s.patchCaption.includes('已全应用')
-      && s.patchCaption.includes('purge_status'),
+      && (s.patchCaption.includes('明细见') || s.patchCaption.includes('purge_status')),
     JSON.stringify(s.patchCaption))
   // 原来断言 s.tables === undefined 是恒真的——collect 压根不产这个键，
   // 等于什么都没验。真正该验的是「面板结构里没有表格节点、也没有 data.tables 绑定」。
   // 必须把 home 传进去：不传的话 buildView 会读真实 ~/.dsh 的 profile，
   // 本机装法不同（装在 /tmp 还是持久目录）会让面板结构变、测试结果跟着飘。
-  const view = buildView(root)
+  const view = buildView(home)
   const flat = JSON.stringify(view)
   check('面板结构里没有表格节点', !flat.includes('"table"'), flat.slice(0, 60))
   check('没有任何 data.tables 绑定', !flat.includes('data.tables'))
-  // v2 是三页签，块在 items[0].children 里；v1 才是 children。两种都按「状态页块数」验。
-  const page = view.type === 'tabs' ? (view.items?.[0]?.children || []) : (view.children || [])
+  // v2 页签是 4 个并列的 stack，每个 stack 的 children[0] 是 list（图标+标题+副标题+动作 switchTab）；
+  // 根 stack 的 children 前面是这 4 个页签节点、后面才是当前页的块；v1 直接是 children。
+  const isTabNode = (n) => !!n && n.type === 'stack' && Array.isArray(n.children) && n.children[0]?.type === 'list' && n.children[0].items?.[0]?.action?.id === 'switchTab'
+  const tabCount = (() => { if (view.type !== 'stack' || !Array.isArray(view.children)) return 0; let k = 0; while (isTabNode(view.children[k])) k++; return k })()
+  const isV2 = view.v === 2
+  const page = isV2 ? view.children.slice(tabCount) : (view.children || [])
   check('状态页块数正常（总结 / 可选更新行 / 补丁 / 主按钮 / 底部按钮）',
     page.length >= 3 && page.length <= 6, String(page.length))
+  if (isV2) check('v2 面板顶部有 4 个列表页签卡片', tabCount === 4, 'tabCount=' + tabCount)
+  if (isV2 && tabCount === 4) {
+    check('页签是 4 行卡片（状态/补丁/注入/设置），当前页整行带底色',
+      JSON.stringify(view.children.slice(0, 4).map((c) => c.children[0].items[0].title)) === JSON.stringify(['状态', '补丁', '注入', '设置']) && view.children[0].style && view.children[0].style.background === 'blue' && !(view.children[1].style && view.children[1].style.background),
+      JSON.stringify(view.children.slice(0, 4).map((c) => c.style)))
+    const viewAt = (tab) => { writeState(home, { panelTab: tab }); const v = buildView(home); return v.children.slice(tabCount) }
+    const ptab = viewAt('patch')
+    const itab = viewAt('inject')
+    const pc = ptab.find((x) => x && x.type === 'collapsible')
+    const ic = itab.find((x) => x && x.type === 'collapsible')
+    check('补丁页明细收在默认收起的折叠块里', !!pc && pc.expanded === false && Array.isArray(pc.children) && pc.children.length > 0)
+    const pcs = ptab.filter((x) => x && x.type === 'collapsible')
+    check('补丁页按状态分成两个折叠（已应用 / 不适用）',
+      pcs.some((c) => c.label && c.label.$ === 'data.patchAppliedFoldLabel')
+      && pcs.some((c) => c.label && c.label.$ === 'data.patchOtherFoldLabel'), String(pcs.length))
+    check('补丁页有「最近操作记录」折叠（ops-audit 有记录）',
+      pcs.some((c) => c.label && c.label.$ === 'data.auditFoldLabel'), String(pcs.length))
+    check('注入页层级表收在默认收起的折叠块里', !!ic && ic.expanded === false && Array.isArray(ic.children) && ic.children.length > 0)
+  }
 }
 
 console.log('\n场景 2：注入层被关掉')
@@ -166,7 +193,7 @@ console.log('\n场景 2：注入层被关掉')
   const root = tmp('scn-s2-')
   fs.cpSync(ENGINE_SRC, root, { recursive: true })
   const home = fakeHome(false)
-  patchApply(home, { root })
+  patchApply(home, { root, repoRoot: tmp('scn-repo-') })
   const s = collect(home, { aiRoot: root })
   console.log('    状态条：' + s.alertText)
   check('状态条出现', s.alert === true)
@@ -246,7 +273,7 @@ console.log('\n场景 7：补丁打了一半（模拟 apply 中途崩）')
   const root = tmp('scn-s7-')
   fs.cpSync(ENGINE_SRC, root, { recursive: true })
   const home = fakeHome(true)
-  patchApply(home, { root })
+  patchApply(home, { root, repoRoot: tmp('scn-repo-') })
   // 把前 5 个目标文件换回原版
   const rb = realBackup()
   let n = 0
@@ -308,13 +335,13 @@ console.log('\n场景 8：库里只有脏备份，用户点「还原补丁」')
   check('拒绝时引擎一个字节都没被改', before === after)
 }
 
-console.log('\n场景 9：引擎版本不适配时点「一键注入」')
+console.log('\n场景 9：引擎版本不适配时点「一键开启」')
 {
   const root = tmp('scn-s9-')
   fs.mkdirSync(path.join(root, 'dsh-base'), { recursive: true })
   fs.writeFileSync(path.join(root, 'dsh-base', 'package.json'), JSON.stringify({ version: '9.9.9-unknown' }))
   const home = fakeHome(true)
-  const r = patchApply(home, { root })
+  const r = patchApply(home, { root, repoRoot: tmp('scn-repo-') })
   const msg = String((r.errors[0] && r.errors[0].error) || '')
   console.log('    ok=' + r.ok + '  提示=' + msg.slice(0, 60))
   check('拒绝打补丁', r.ok === false)
@@ -379,7 +406,7 @@ console.log('\n场景 11：备份里某个文件丢了（预检就该拦住，�
 
 
 
-console.log('\n场景 12：一键注入——已打满时短路，没打满时必须真打')
+console.log('\n场景 12：一键开启——已打满时短路，没打满时必须真打')
 {
   // 短路判据写错就会「该打不打」，这是最难发现的一类 bug：面板说正常，实际补丁没生效。
   // 所以两侧都要验：打满时必须跳过（省 4-5 秒），没打满时必须真打 46 个文件。
@@ -390,9 +417,9 @@ console.log('\n场景 12：一键注入——已打满时短路，没打满时�
   fs.cpSync(ENGINE_SRC, T1, { recursive: true })
   const H1 = tmp('och1-')
   fs.mkdirSync(H1 + '/dsh-purge', { recursive: true })
-  const first = patchApply(H1, { root: T1 })
+  const first = patchApply(H1, { root: T1, repoRoot: tmp('scn-repo-') })
   const t0 = Date.now()
-  const again = patchApply(H1, { root: T1 })
+  const again = patchApply(H1, { root: T1, repoRoot: tmp('scn-repo-') })
   const ms = Date.now() - t0
   console.log('    已打满再点一次：applied=' + again.applied + ' upToDate=' + again.upToDate + ' 耗时=' + ms + 'ms')
   check('已打满时短路（applied=0）', again.applied === 0, String(again.applied))
@@ -418,7 +445,7 @@ console.log('\n场景 12：一键注入——已打满时短路，没打满时�
   check('干净引擎上确实一条都没打（否则下面的对照没意义）', applied0 === 0, String(applied0))
   const H2 = tmp('och2-')
   fs.mkdirSync(H2 + '/dsh-purge', { recursive: true })
-  const fresh = patchApply(H2, { root: clean })
+  const fresh = patchApply(H2, { root: clean, repoRoot: tmp('scn-repo-') })
   console.log('    干净引擎第一次打：applied=' + fresh.applied + ' upToDate=' + fresh.upToDate)
   check('没打满时必须真打', fresh.applied > 0, String(fresh.applied))
   check('没打满时不能标 upToDate', fresh.upToDate !== true, String(fresh.upToDate))
@@ -430,7 +457,7 @@ console.log('\n场景 12：一键注入——已打满时短路，没打满时�
   fs.cpSync(ENGINE_SRC, half, { recursive: true })
   const Hpre = tmp('oc3pre-')
   fs.mkdirSync(Hpre + '/dsh-purge', { recursive: true })
-  patchApply(Hpre, { root: half })
+  patchApply(Hpre, { root: half, repoRoot: tmp('scn-repo-') })
   if (rb) {
     let n = 0
     for (const f of rb.files) {
@@ -449,7 +476,7 @@ console.log('\n场景 12：一键注入——已打满时短路，没打满时�
   const H3 = tmp('och3-')
   fs.mkdirSync(H3 + '/dsh-purge', { recursive: true })
   fs.cpSync(Hpre + '/dsh-purge/patch-backup', H3 + '/dsh-purge/patch-backup', { recursive: true })
-  const halfRun = patchApply(H3, { root: half })
+  const halfRun = patchApply(H3, { root: half, repoRoot: tmp('scn-repo-') })
   console.log('    半截引擎点一键：applied=' + halfRun.applied + ' upToDate=' + halfRun.upToDate)
   check('半截引擎不许短路', halfRun.upToDate !== true, String(halfRun.upToDate))
   // 半截状态下：要么真打、要么明确拒绝，但不许「假装成功」
@@ -473,7 +500,7 @@ console.log('\n场景 13：目标文件被删掉时，不许短路（否则永�
   fs.cpSync(ENGINE_SRC, T, { recursive: true })
   const H = tmp('mfh-')
   fs.mkdirSync(H + '/dsh-purge', { recursive: true })
-  patchApply(H, { root: T })          // 先打满
+  patchApply(H, { root: T, repoRoot: tmp('scn-repo-') })          // 先打满
 
   // 挑一个真实存在的目标文件删掉
   const rowsNow = probe(T)
@@ -499,14 +526,14 @@ console.log('\n场景 13：目标文件被删掉时，不许短路（否则永�
       'missingTargets=' + withMissing.length + ' no_file=' + wentNoFile.length)
 
     const t0 = Date.now()
-    const r2 = patchApply(H, { root: T })
+    const r2 = patchApply(H, { root: T, repoRoot: tmp('scn-repo-') })
     console.log('    再点一键：applied=' + r2.applied + ' upToDate=' + r2.upToDate)
     check('有目标缺失时不许短路', r2.upToDate !== true, String(r2.upToDate))
     check('文件被补回来了', fs.existsSync(victim), '补不回来会一直缺')
   }
 }
 
-console.log('\n场景 14：一键注入无论哪条路径都要给一句话，不许静默')
+console.log('\n场景 14：一键开启无论哪条路径都要给一句话，不许静默')
 {
   // 用户报「点注入有时跳提示有时不跳」。根因是 deferred 的 result 在 signal.aborted 时
   // 返回了空对象 {}——补丁其实打完了，但用户一个字都看不到。慢的那次更容易被 abort，
@@ -521,7 +548,7 @@ console.log('\n场景 14：一键注入无论哪条路径都要给一句话，�
   let acts = null
   const go = {
     strip: (i, f) => { f('s', () => {}); return () => {} },
-    panel: (i, spec) => { spec.view(); spec.data('p', () => {}); acts = spec.actions; return () => {} },
+    panel: (i, spec) => { spec.view(); spec.data('p', () => {}); if (i === 'status') acts = spec.actions; return () => {} },
   }
   installDshGo(
     { get: (n) => (n === 'dshGo' ? go : null), effect: (f) => f(), on: () => {}, emit: () => {} },
@@ -549,7 +576,7 @@ console.log('\n场景 14：一键注入无论哪条路径都要给一句话，�
   const H2 = tmp('tth2-')
   fs.mkdirSync(H2 + '/dsh-purge', { recursive: true })
   let acts2 = null
-  const go2 = { strip: (i, f) => { f('s', () => {}); return () => {} }, panel: (i, s) => { s.view(); s.data('p', () => {}); acts2 = s.actions; return () => {} } }
+  const go2 = { strip: (i, f) => { f('s', () => {}); return () => {} }, panel: (i, s) => { s.view(); s.data('p', () => {}); if (i === 'status') acts2 = s.actions; return () => {} } }
   installDshGo(
     { get: (n) => (n === 'dshGo' ? go2 : null), effect: (f) => f(), on: () => {}, emit: () => {} },
     { home: H2, config: { aiRoot: badRoot }, warn: () => {} },
@@ -605,6 +632,80 @@ console.log('\n场景 15：更新收尾必须跑在独立进程里（不能阻�
     }
   }
 }
+console.log('\n场景 20：双备份——主备份没了或坏了，用仓库根副备份兜底')
+{
+  const root = tmp('scn-dual-')
+  fs.cpSync(ENGINE_SRC, root, { recursive: true })
+  const home = fakeHome(true)
+  const repo = tmp('scn-dual-repo-')
+  const pa = patchApply(home, { root, repoRoot: repo })
+  check('apply 成功并建主备份', pa.ok === true && !!pa.backupDir)
+  const mirrors = fs.readdirSync(repo).filter((n) => /^backup-.*-m$/.test(n))
+  check('仓库根生成了副备份', mirrors.length === 1, mirrors.join(','))
+  fs.rmSync(pa.backupDir, { recursive: true, force: true })
+  const r1 = patchRevert(home, { root, repoRoot: repo })
+  check('主备份被删：用副备份还原成功', r1.ok === true, String(r1.reason || (r1.errors[0] && r1.errors[0].error) || ''))
+  const pa2 = patchApply(home, { root, repoRoot: repo })
+  // 把主备份标成「脏备份」：manifest 里带 appliedIds（= 存的是打过补丁的状态）
+  const mf = path.join(pa2.backupDir, 'manifest.json')
+  const mm = JSON.parse(fs.readFileSync(mf, 'utf8'))
+  mm.appliedIds = ['1']
+  fs.writeFileSync(mf, JSON.stringify(mm))
+  const r2 = patchRevert(home, { root, repoRoot: repo })
+  check('主备份被污染：用副备份还原成功', r2.ok === true, String(r2.reason || (r2.errors[0] && r2.errors[0].error) || ''))
+  // 主备份缺文件：patchApply 不该复用缺文件的主备份，应退到副备份
+  const pa3 = patchApply(home, { root, repoRoot: repo })
+  const mf3 = JSON.parse(fs.readFileSync(path.join(pa3.backupDir, 'manifest.json'), 'utf8'))
+  fs.rmSync(path.join(pa3.backupDir, 'files', mf3.files[0].rel), { force: true })
+  const pa4 = patchApply(home, { root, repoRoot: repo })
+  check('主备份缺文件：patchApply 退到副备份（不报错）', pa4.ok === true, String((pa4.errors[0] && pa4.errors[0].error) || ''))
+}
+
+console.log('\n场景 21：面板动作、默认状态页、排障面板与 state 白名单')
+{
+  const H = tmp('scn-ui-')
+  const R = tmp('scn-ui-root-')
+  fs.cpSync(ENGINE_SRC, R, { recursive: true })
+  fs.mkdirSync(path.join(H, 'dsh-purge'), { recursive: true })
+  fs.writeFileSync(path.join(H, 'dsh-purge', 'state.json'), JSON.stringify({ enabled: true }))
+  const acts = {}
+  const views = {}
+  const mkGo = (suffix) => ({
+    strip: (i, f) => { f('s', () => {}); return () => {} },
+    panel: (i, spec) => { acts[i + suffix] = spec.actions; views[i + suffix] = spec.view; spec.data('p', () => {}); return () => {} },
+    refresh: () => {},
+  })
+  const ctxOf = (go) => ({ get: (n) => (n === 'dshGo' ? go : null), effect: (f) => f(), on: () => {}, emit: () => {} })
+  installDshGo(ctxOf(mkGo('')), { home: H, config: { aiRoot: R }, warn: () => {} })
+  const st = acts.status
+  const sw = st.switchTab(null, { value: { tab: 'patch' } })
+  check('switchTab 写 state.panelTab 并返回 refresh+patch', sw && sw.refresh === true && sw.patch && sw.patch.panelTab === 'patch' && readState(H).panelTab === 'patch', JSON.stringify(sw))
+  const hl = (v) => v.children.slice(0, 4).map((c) => c.style && c.style.background === 'blue')
+  const vAfter = views.status()
+  check('切页后取视图保持补丁页（第 2 张高亮）', hl(vAfter)[1] === true && hl(vAfter)[0] === false && readState(H).panelTab === 'patch', JSON.stringify(hl(vAfter)))
+  // 再装一次（新闭包 = 没有切页登记，等同打开面板）→ 取视图应回到状态页
+  installDshGo(ctxOf(mkGo('2')), { home: H, config: { aiRoot: R }, warn: () => {} })
+  const vOpen = views.status2()
+  check('打开面板取视图默认回到状态页（第 1 张高亮，state 写回 status）', hl(vOpen)[0] === true && readState(H).panelTab === 'status', JSON.stringify(hl(vOpen)) + ' ' + readState(H).panelTab)
+  const sb = acts.status2.setAutoReapply(null, { value: false })
+  check('setAutoReapply 写 state.autoReapply=false 且 patch 带 autoReapplyOn=false', readState(H).autoReapply === false && sb && sb.patch && sb.patch.autoReapplyOn === false, JSON.stringify(sb))
+  const data = collect(H, { aiRoot: R })
+  check('collect 返回不带 diag 大字段', !('diagText' in data) && !('diagFull' in data) && !('diagTextLines' in data) && !('diagRows' in data), Object.keys(data).filter((k) => k.startsWith('diag')).join(','))
+  check('collect 带 summarySub / diagShort / diagMeta', typeof data.summarySub === 'string' && Array.isArray(data.diagShort) && data.diagShort.length > 0 && typeof data.diagMeta === 'string' && data.diagMeta.length > 0, typeof data.summarySub + ' ' + (data.diagShort && data.diagShort.length))
+  const dv = buildDiagView(H)
+  const kinds = dv.children.map((c) => c.type)
+  check('排障面板 v2：小字+按钮+keyValue+两个折叠', dv.v === 2 && kinds[0] === 'text' && kinds[1] === 'actions' && kinds[2] === 'keyValue' && dv.children.filter((c) => c.type === 'collapsible').length === 2, JSON.stringify(kinds))
+  const fold = dv.children.find((c) => c.type === 'collapsible' && c.label === '完整报告')
+  check('排障面板「完整报告」折叠里是 codeBlock 且不超过 8000 字', !!fold && fold.children[0] && fold.children[0].type === 'codeBlock' && String(fold.children[0].code || '').length <= 8000, fold ? String(fold.children[0] && fold.children[0].code || '').length : 'none')
+  writeState(H, { scrubHistory: false, recoverRefusal: false, salvageReply: false, autoCheckUpdate: false, nativeRepair: true, panelTab: 'inject' })
+  const rs = readState(H)
+  check('state 白名单新字段读写往返', rs.scrubHistory === false && rs.recoverRefusal === false && rs.salvageReply === false && rs.autoCheckUpdate === false && rs.nativeRepair === true && rs.panelTab === 'inject', JSON.stringify(rs).slice(0, 120))
+  check('detectRoot 显式参数优先', detectRoot(R) === R)
+  process.env.DSH_AI_ROOT = R
+  check('detectRoot 读 DSH_AI_ROOT', detectRoot() === R)
+  delete process.env.DSH_AI_ROOT
+}
+
 // 收尾：把本次造的所有临时目录删掉。每条 mkdtemp 都记在 created 里，
 // 不删的话跑十几次就攒出几百个 /tmp/scn-*（实测跑半天到 757 个）。
 for (const d of created) {

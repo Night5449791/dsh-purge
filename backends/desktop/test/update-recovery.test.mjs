@@ -68,14 +68,13 @@ test('installed revision seeding cannot advance an existing applied version', t 
   assert.equal(fs.readFileSync(path.join(dir,'installed-rev'),'utf8'),'apply:1.6.2\n');
   assert.equal(fs.readFileSync(path.join(dir,'applied.json'),'utf8'),before);
 });
-test('actual checkUpdate uses all profile disk versions rather than the running package version', async t => {
+test('unified checkUpdate reports online updates disabled instead of inspecting upstream versions', async t => {
   const {targets} = fixture(t);
   const {checkUpdate} = await import('../lib/update.js');
   const services = { installSites:()=>targets, listVersions:async()=>({versions:[{...release,channel:'stable',source:'fork',kind:'release'}],releases:[release],upstream:{available:true}}) };
-  fs.writeFileSync(path.join(targets[0].dir,'package.json'),JSON.stringify({name:PACKAGE,version:release.version}));
-  let r=await checkUpdate(services); assert.equal(r.hasUpdate,true);assert.equal(r.retryIncomplete,true);assert.equal(r.targets.length,2);
-  fs.writeFileSync(path.join(targets[1].dir,'package.json'),JSON.stringify({name:PACKAGE,version:release.version}));
-  r=await checkUpdate(services);assert.equal(r.hasUpdate,false);assert.equal(r.lanes.stable.hasUpdate,false);
+  const r=await checkUpdate(services);
+  assert.equal(r.ok,false); assert.equal(r.hasUpdate,false);
+  assert.match(r.error,/统一版不做在线更新/);
 });
 
 test('download/integrity failure never starts a backup, install or rollback', async t => {

@@ -6,8 +6,8 @@ DSH Purge 的合并版：同一份插件同时支持 **DSH（Desktop / Web）** 
 
 | 宿主 | 后端 | 能力 |
 | --- | --- | --- |
-| DSH Desktop / Web | `backends/desktop`（社区版 1.8.14） | 完整 Purge 面板、规则/技能/预设、演练台/红队、73 条宿主补丁、Web 设置页 |
-| dsh-go 手机 App | `backends/go`（移植版 0.9.2） | 输入框上方「破甲状态」胶囊/原生面板、87 条 dsh-go 补丁、历史清洗、拒答续跑 |
+| DSH Desktop / Web | `backends/desktop`（社区版 1.8.24） | 完整 Purge 面板、规则/技能/预设、演练台/红队、73 条宿主补丁、Web 设置页 |
+| dsh-go 手机 App | `backends/go`（移植版 0.9.9） | 输入框上方「破甲状态」胶囊/原生面板、87 条 dsh-go 补丁、历史清洗、拒答续跑 |
 
 > 社区通常把这类插件叫「破甲」。它不改模型权重、不动你的项目文件，只调整模型看到的系统提示与执行侧的默认审批/沙箱行为。**会修改引擎源码、关闭默认的人工确认环节（桌面版需在面板点「应用」，dsh-go 版安装时自动打补丁）**，请只在自有或获授权环境中使用，并自行评估风险。
 
@@ -106,8 +106,8 @@ cd backends/desktop && node --test test/plugin-lifecycle.test.mjs
 
 上游：
 
-- 桌面/Web：https://github.com/kingcharleslzy-ai/dsh-purge（1.8.14）
-- dsh-go：https://github.com/NANA7MI0/dsh-purge-go（0.9.2）
+- 桌面/Web：https://github.com/kingcharleslzy-ai/dsh-purge（1.8.24）
+- dsh-go：https://github.com/NANA7MI0/dsh-purge-go（0.9.9）
 - 注入提示词来源：https://github.com/LanJinGod/dsh-purge-go（AGPL-3.0）
 
 本项目是非官方社区项目，与 DeepSeek / DSH 官方无隶属或背书关系。

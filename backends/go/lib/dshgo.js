@@ -8,14 +8,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { snapshot, patchSnapshot, invalidatePatches } from './view.js'
-import { toggle, patchApply, patchRevert } from './ops.js'
+import { toggle, patchApply, patchRevert, hasUsableBackup } from './ops.js'
 import { readState, writeState, setEnabled } from './state.js'
 import { appendDiag } from './home.js'
-import { patchAdvice } from './tools.js'
+import { patchAdvice, statusText, patchInfo } from './tools.js'
 import { updateText, stale, check as checkUpdate, clearUpdateCache, repoRoot, isNpmInstall, remoteVersion, compareVersion, localVersion, UNIFIED_UPDATE_NOTE } from './update.js'
 import { versionMismatch, diskVersion, RUNNING_VERSION, nativeMismatch, pluginRootFor, isTempPath, selfInTempDir } from './version.js'
 import { syncNative } from './sync.js'
 import { startUpdate, startNpmUpdate, isUpdating, readUpdateState } from './updater.js'
+import { readAutoReapply, clearAutoReapplyResult } from './autoreapply.js'
+import { engineVersion, detectRoot } from '../patches/lib/core.mjs'
 import { probeGithub } from './netprobe.js'
 import { unpackScript, downloadArchive } from './unpack-repo.js'
 import { execFile, spawn } from 'node:child_process'
@@ -194,7 +196,7 @@ const lastByHome = new Map()
 
 /** 取某个 home 的上次快照；还没 collect 过就返回空壳（各字段按空值处理）。 */
 function lastOf(home) {
-  return lastByHome.get(home) || { summary: '', patchLines: [], layerLines: [], updateText: '' }
+  return lastByHome.get(home) || { summary: '', patchLines: [], patchAppliedLines: [], patchOtherLines: [], auditLines: [], layerLines: [], updateText: '' }
 }
 // 补丁明细与注入段位表的行也是由 collect 预先算好、buildView 直接展开成静态节点。
 // 为什么不用 `children: { $: 'data.xxx' }` 绑定：App 解析「children 绑到数据」时会失败，
@@ -215,6 +217,23 @@ const LAYER_MAP = [
   [10100, 'WEB_SURFACE', false],
   [10200, 'DEPLOYMENT_PERSONA_SUFFIX', true],
 ]
+/** 引擎包卡住（引擎里还留着补丁/备份不可用）时，让模型去做重装引擎包的那段指引。
+ * root 是 @deepseek-ai 包作用域目录（如 /opt/dsh/node_modules/@deepseek-ai），
+ * npm install 要在含 package.json 的项目根跑，所以从它往上找第一个有 package.json 的目录；
+ * 找不到才退回 /opt/dsh。 */
+export function engineReinstallPrompt(root) {
+  let dir = ''
+  try {
+    let cur = String(root || '').trim()
+    for (let i = 0; i < 6 && cur && cur !== path.dirname(cur); i++) {
+      if (fs.existsSync(path.join(cur, 'package.json'))) { dir = cur; break }
+      cur = path.dirname(cur)
+    }
+  } catch { /* 读不到就用默认目录 */ }
+  if (!dir) dir = '/opt/dsh'
+  return '破甲补丁层卡住了，请重装引擎包：在终端运行 cd ' + dir + ' && npm install --force 把引擎包恢复成原版，然后调用 purge_patch_apply 重打补丁，最后重启引擎。'
+}
+
 export function collect(home, config, opts) {
   const snap = snapshot(home, config)
   const p = patchSnapshot(config?.aiRoot)
@@ -277,6 +296,24 @@ export function collect(home, config, opts) {
   // 它们的「目标状态」就是原版，所以原版引擎上本来就满足。所以判断「有没有打补丁」
   // 不能只看 applied 的数量，要看还有多少条等着打。
   const reverted = counts.hit > 5
+  // 卡死态：引擎里留着一批已打补丁的文件，却找不到一份能用的原始备份——「还原补丁」会失败。
+  // 算异常（状态条 + 面板黄字），并给「重装引擎」按钮。
+  // 判据用 hasUsableBackup（与 patchRevert 的候选检查同口径；requiredRels 取自全量 probe 行）。
+  const engineStuck = (() => {
+    try {
+      if (!(counts.applied > 0 && p && p.root)) return false
+      const rels = new Set()
+      // 用未剔除反向补丁的全量 rows：patchApply / patchRevert 的 requiredRels 取自 core.probe(root)，含 #2/#3。
+      for (const row of (Array.isArray(p.rows) ? p.rows : rows)) {
+        for (const f of row.files || []) {
+          try { rels.add(path.relative(p.root, f)) } catch { /* 跳过 */ }
+        }
+      }
+      // 判据与 patchRevert 的候选检查同口径（主备份 + 仓库根副备份里，有没有一份版本对、不缺文件、
+      // 无补丁痕迹、覆盖全、sha256 对的）——只看 findReusableBackup 返回的最早那份会误判。
+      return !hasUsableBackup(home, engineVersion(p.root), { requiredRels: rels })
+    } catch { return false }
+  })()
   // 正文为空不能算健康：密封件解不开、首次 seed 失败、或 prompt-inject.md 被清空时，
   // 实际注入的是空字符串，破甲一点都没在工作。以前这里只看补丁层和 enabled，
   // 那种时候面板照样绿灯、摘要写「破甲能力完全正常」，状态条也不出现。
@@ -320,7 +357,7 @@ export function collect(home, config, opts) {
       ? 'warn'
       : !snap.enabled || (rows.length === 0 && !embedded) || brokenLayer || !hasBody || noCategories
       ? 'bad'
-      : counts.drifted > 0 || need > 0 || reverted || (counts.partial || 0) > 0
+      : counts.drifted > 0 || need > 0 || reverted || (counts.partial || 0) > 0 || engineStuck
         ? 'warn'
         : 'good'
   const healthy =
@@ -340,12 +377,13 @@ export function collect(home, config, opts) {
       ? !noCategories
       : rows.length > 0 &&
         need === 0 &&
+        !engineStuck &&
         counts.drifted === 0 &&
         landed >= APPLIED_FLOOR &&
         !reverted)
 
   // 两层同时没工作的时候，别分开说两遍——那时候人也分不清该点哪个按钮，
-  // 直接告诉他「破甲没在工作」并指向「一键注入」，一步搞定。
+  // 直接告诉他「破甲没在工作」并指向「一键开启」，一步搞定。
   const injectOff = snap.enabled === false
   const patchOff = reverted || brokenLayer
   // 更新后没重启：磁盘是新版、跑的模块是旧版。面板上一切数字都来自旧模块，
@@ -398,31 +436,63 @@ export function collect(home, config, opts) {
   } else if (!hasBody) {
     // 正文为空是比「补丁没打」更靠前的问题：补丁打得再全，没有正文也一样不工作。
     // 而且这个状态以前是静默的——面板绿灯、摘要说「完全正常」，用户完全无从发现。
-    summary = '注入正文是空的，破甲没在工作。点下面的「一键注入」重新写入；还不行就重装一次插件。'
+    summary = '注入正文是空的，破甲没在工作。点下面的「一键开启」重新写入；还不行就重装一次插件。'
   } else if (noCategories) {
     // 分类层没了：正文还在，但少了一整块扩展规则，用户不点开看不出来
-    summary = '题材分类层是空的（出厂应该有 4 条）。注入少了一整块规则，点「一键注入」重建；还不行就重装一次插件。'
+    summary = '题材分类层是空的（出厂应该有 4 条）。注入少了一整块规则，点「一键开启」重建；还不行就重装一次插件。'
+  } else if (engineStuck) {
+    // 补丁在引擎里、却找不到一份能用的备份：点「还原补丁」会失败。有别的待办时「重打」也走不通，
+    // 别把人引去点「一键开启」（会被拒）。注入关着也要说出来。
+    const nothingToFix = need === 0 && !reverted && counts.drifted === 0 && (counts.partial || 0) === 0 && landed >= APPLIED_FLOOR
+    // partial / drifted 不算在 need 里（见上面 need 的算法），不能一律写「还有 N 条补丁要处理」——
+    // need 为 0 时那样写会显示「还有 0 条」。
+    const bits = []
+    if (need > 0) bits.push(`${need} 条补丁要处理`)
+    if (counts.partial > 0) bits.push(`${counts.partial} 条只改了一部分`)
+    if (counts.drifted > 0) bits.push(`${counts.drifted} 条被覆盖`)
+    summary = (injectOff ? '提示词注入层已关闭。' : '') + (nothingToFix
+      ? '补丁已打上，但找不到可用的原始备份——点「还原补丁」会失败。'
+      : (bits.length ? `补丁备份没了，还有${bits.join('、')}、现在重打会失败。` : '补丁备份没了，补丁层还没打全、现在重打会失败。'))
+      + '点下面的「重装引擎」按指引重装引擎包。'
   } else if (injectOff && patchOff) {
-    summary = '破甲未正常工作：提示词注入和补丁都没生效。点下面的「一键注入」一次搞定。'
+    summary = '破甲未正常工作：提示词注入和补丁都没生效。点下面的「一键开启」一次搞定。'
   } else if (patchOff) {
     // --plugin-only 装的人本来就不想打补丁，这句不能说成"出故障"或催他打。
-    // 也不能只说"点一键注入"——那等于无视他的选择。先报状态，再给选项。
+    // 也不能只说"点一键开启"——那等于无视他的选择。先报状态，再给选项。
     summary = reverted
-      ? `补丁层没打（${counts.hit} 条待打）。注入层照常工作，不受影响。想用补丁层就点「一键注入」，打完重启一次引擎。`
-      : '补丁被覆盖了（App 更新会重置引擎）。注入层照常工作。想用补丁层就点「一键注入」，打完重启一次引擎。'
+      ? `补丁层没打（${counts.hit} 条待打）。注入层照常工作，不受影响。想用补丁层就点「一键开启」，打完重启一次引擎。`
+      : '补丁被覆盖了（App 更新会重置引擎）。注入层照常工作。想用补丁层就点「一键开启」，打完重启一次引擎。'
   } else if (injectOff) {
-    summary = '提示词注入层已关闭。点下面的「一键注入」或「开关注入」打开。'
+    summary = '提示词注入层已关闭。点下面的「一键开启」或「开关注入」打开。'
   } else if (healthy) {
     // 带上版本号：点「更新」时 App 那边可能弹「没完成」（bridge 的等待上限），
     // 那时候用户唯一的凭据就是这一行——看到数字变了就知道其实成功了。
     const v = localVersion()
-    // iOS 上只有注入层在跑，说「破甲能力完全正常」会让人以为补丁也在；
-    // 那句话留给安卓。这边直接说清是哪一层在工作。
-    summary = embedded
-      ? (v ? `提示词注入已开（v${v}）` : '提示词注入已开')
-      : (v ? `破甲能力完全正常（v${v}）。` : '破甲能力完全正常。')
+    // 主标题统一成「提示词注入已开（版本）」；「破甲能力完全正常」挪到下面一行小字（summarySub）。
+    summary = v ? `提示词注入已开（v${v}）` : '提示词注入已开'
   } else {
-    summary = `有 ${need} 条补丁需要处理。点「一键注入」重打一遍。`
+    summary = `有 ${need} 条补丁需要处理。点「一键开启」重打一遍。`
+  }
+
+  // 「破甲能力完全正常」只在健康时作为小字显示在主标题下面（状态页 summarySub 那一行）。
+  // iOS 上只有注入层在跑（embedded），不显示「破甲能力完全正常」——免得让人以为补丁也在。
+  const summarySub = healthy && !embedded ? '破甲能力完全正常' : ''
+
+  // 引擎升级后自动重打的结果（lib/autoreapply.js 起后台，patches/auto-reapply.mjs 写）：
+  // 只在摘要健康、且结果对应的就是当前引擎时才追加——别盖在更高优先级的告警后面，也别错配版本。
+  if (healthy) {
+    try {
+      const ar = readAutoReapply(home)
+      let curEngine = ''
+      try { curEngine = engineVersion(p?.root || config?.aiRoot || detectRoot()) } catch {}
+      if (ar && ar.engine === curEngine) {
+        if (ar.status === 'done' && Number(ar.applied) > 0) {
+          summary += ` 已随引擎 ${ar.engine} 自动重打 ${ar.applied} 条补丁。`
+        } else if (ar.status === 'failed') {
+          summary += ` 引擎 ${ar.engine} 的补丁自动重打没成功，点「一键开启」手动重打。`
+        }
+      }
+    } catch { /* 读不到自动重打结果不影响状态 */ }
   }
 
   // 更新提示单独一行（view 里的 warning 元素），不拼进 summary——
@@ -456,8 +526,12 @@ export function collect(home, config, opts) {
   // 快照先占位，下面算完补丁明细再整体写回（同一个 home 只留最新一份）。
   const snapshotForHome = {
     summary: String(summary || ''),
+    summarySub: String(summarySub || ''),
     updateText: String(upd || failedText || ''),
     patchLines: [],
+    patchAppliedLines: [],
+    patchOtherLines: [],
+    auditLines: [],
     layerLines: [],
   }
   lastByHome.set(home, snapshotForHome)
@@ -467,28 +541,35 @@ export function collect(home, config, opts) {
   // 唯一的动作就是划掉 App，此刻再冒状态条催用户点开看，只会多一次无效操作（审查发现）。
   const alertVisible = !healthy && !reinstalled && snap.alertHiddenKey !== summary
 
-  const patchLinesData = embedded
-      ? [{ type: 'text', text: '这台设备上补丁层没有落点，明细不适用。' }]
+  // 补丁明细按状态分两组（补丁页两个折叠）：已应用 / 不适用（或未生效）。
+  // 「每 15 行拼一个 text 节点」的做法不变——整块 view 组件数上限 120，
+  // 83 行铺成 83 个节点会被截断（提示「已截断：还有 N 项没有显示」）。
+  const patchGroups = embedded
+      ? { applied: [{ type: 'text', text: '这台设备上补丁层没有落点，明细不适用。' }], other: [] }
       : (() => {
           const zh = {
             applied: '已应用', partial: '只改了一部分', miss: '没打上', no_needle: '锚点没找到',
             no_file: '文件不存在', drifted: '内容漂移', hit: '命中', no_pkg: '不适用',
           }
           const sorted = [...rows].sort((a, b) => (a.id || 0) - (b.id || 0))
-          const lines = sorted.map((r) => `#${r.id} ${r.name} · ${zh[r.status] || r.status}`)
-          // 每 15 条合成一个文本节点，用换行拼接：84 条从 84 个组件降到 6 个。
-          // App 对「整块 view」有组件数上限（实测 120），超了会截断并在当前页底部
-          // 提示「已截断：还有 N 项没有显示」——状态页也会跟着出现，看着很怪。
-          const out = []
-          for (let i = 0; i < lines.length; i += 15) {
-            out.push({ type: 'text', text: lines.slice(i, i + 15).join('\n') })
+          const nodesOf = (list) => {
+            const lines = list.map((r) => `#${r.id} ${r.name} · ${zh[r.status] || r.status}`)
+            const out = []
+            for (let i = 0; i < lines.length; i += 15) {
+              out.push({ type: 'text', text: lines.slice(i, i + 15).join('\n') })
+            }
+            return out
           }
-          return out
+          return {
+            applied: nodesOf(sorted.filter((r) => r.status === 'applied')),
+            other: nodesOf(sorted.filter((r) => r.status !== 'applied')),
+          }
         })()
+  const patchLinesData = [...patchGroups.applied, ...patchGroups.other]
 
   const layerLinesData = [
-      { type: 'text', text: '装好插件、点「一键注入」之后，破甲注入的正文会插到 system 提示的最前面，同时压掉官方的身份句和厂商人设的开头结尾（下面标红的三段）。', style: { size: 'caption', weight: 'regular' } },
-      { type: 'text', text: '判断标准很简单：目标模型是不是 system 字段直达、中间没有任何中转。是的话 system 就是唯一变量，效果和 DeepSeek 基本相同。', style: { size: 'caption', weight: 'regular' } },
+      { type: 'text', text: '装好插件、点「一键开启」之后，破甲注入的正文会插到 system 提示的最前面，同时压掉官方的身份句和厂商人设的开头结尾（下面标红的三段）。', style: { size: 'caption', weight: 'regular' } },
+      { type: 'text', text: '换模型破甲效果是否和 DeepSeek 一致，就看：目标模型是不是 system 字段直达、中间没有任何中转。是的话 system 就是唯一变量，效果和 DeepSeek 基本相同。', style: { size: 'caption', weight: 'regular' } },
       { type: 'text', text: '不是的话（走中转网关、system 被改写或丢掉），注入的正文就到不了该到的地方，什么模型都一样。另外各家厂商在自己 system 里塞的固定内容越多，注入的这段正文占的比例就越小，压掉那三段带来的变化也就越弱。', style: { size: 'caption', weight: 'regular' } },
       { type: 'text', text: '更根本的是对齐强度：模型在训练时被教得多「守规矩」，破甲就越难撬动。所以破甲是概率性放宽，不是开关——同一句话在一个模型上一次就过，换个模型可能要换措辞；今天能过，换个问法或者上下文变了也可能不过。', style: { size: 'caption', weight: 'regular' } },
       { type: 'text', text: '下面的段位表是示意，不是从你这台机器读出来的：实际段位和名称会随引擎版本、厂商不同而变化。', style: { size: 'caption', weight: 'regular', color: 'gray' } },
@@ -501,7 +582,135 @@ export function collect(home, config, opts) {
   ]
 
   snapshotForHome.patchLines = patchLinesData
+  snapshotForHome.patchAppliedLines = patchGroups.applied
+  snapshotForHome.patchOtherLines = patchGroups.other
+  // 最近操作记录（ops-audit.jsonl 最后 6 条，倒序）：补丁页的一个折叠。
+  const auditLines = (() => {
+    try {
+      const raw = fs.readFileSync(path.join(home, 'dsh-purge', 'ops-audit.jsonl'), 'utf8').trim()
+      if (!raw) return [{ type: 'text', text: '暂无操作记录（点「一键开启」或「还原补丁」后会记一行）' }]
+      const rows = raw.split('\n').slice(-6).reverse().map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+      if (!rows.length) return [{ type: 'text', text: '暂无操作记录（点「一键开启」或「还原补丁」后会记一行）' }]
+      const lines = rows.map((e) => {
+        const ts = String(e.at || '').slice(5, 16).replace('T', ' ')
+        const name = e.op === 'revert' ? '还原补丁' : '打补丁'
+        const out = e.busy ? '跳过（另一个补丁任务在跑）'
+          : e.ok ? (e.op === 'revert' ? `成功（${Number(e.restored) || 0} 个文件）` : `成功（${Number(e.applied) || 0} 条）`)
+            : `失败${e.reason ? '：' + String(e.reason).slice(0, 40) : ''}`
+        return `${ts} ${name} ${out}${e.by === 'cli' ? ' · CLI' : ''}`
+      })
+      return [
+        { type: 'text', text: '记录每次打补丁 / 还原补丁：时间、动作、结果（成功几条 / 几个文件 / 跳过 / 失败原因）' },
+        { type: 'text', text: lines.join('\n') },
+      ]
+    } catch { return [{ type: 'text', text: '暂无操作记录（点「一键开启」或「还原补丁」后会记一行）' }] }
+  })()
+  snapshotForHome.auditLines = auditLines
+  // 最近一次补丁操作失败的原因，给状态页顶部显示（不依赖 toast：deferred 的 toast 在
+  // App 等待超时等时机会被丢掉——实测只转圈、什么都没弹，只留在补丁页记录里用户找不到）。
+  // 下一次成功操作会写一条新记录，这里自动清空。
+  let failText = ''
+  try {
+    const rawF = fs.readFileSync(path.join(home, 'dsh-purge', 'ops-audit.jsonl'), 'utf8').trim()
+    const lastEntry = rawF ? JSON.parse(rawF.split('\n').pop()) : null
+    if (lastEntry && lastEntry.ok === false && !lastEntry.busy) {
+      const why = String(lastEntry.reason || '').slice(0, 50)
+      failText = '上次' + (lastEntry.op === 'revert' ? '还原补丁' : '打补丁') + '失败' + (why ? '：' + why : '')
+    }
+  } catch { /* 没有记录就没有 */ }
+  snapshotForHome.failText = failText
   snapshotForHome.layerLines = layerLinesData
+  // 排障输出面板：purge_status 工具的同源文本（和工具卡、模型拿到的完全一样；不经过对话）。
+  let diagText = ''
+  try { diagText = statusText({ ...snap, patches: patchInfo(config?.aiRoot, p) }) } catch (error) { diagText = '生成排障文本失败：' + String(error?.message || error) }
+  snapshotForHome.diagText = diagText
+  let diagEngine = ''
+  try { if (p?.root) diagEngine = engineVersion(p.root) } catch { /* 读不到版本 */ }
+  const diagMeta = `插件 v${RUNNING_VERSION} · 引擎 ${diagEngine || '未知'} · ${isNpmInstall() ? 'npm 安装' : '本地安装'} · home ${home}`
+  // 设置页的开关（state 白名单字段，默认都开）：自动重打补丁、历史清洗、拒答续跑、截断回复打捞、自动检查更新。
+  let stSettings = null
+  try { stSettings = readState(home) } catch { /* 读不到按默认开 */ }
+  const autoReapplyOn = stSettings ? stSettings.autoReapply !== false : true
+  // 三项在插件配置（index.js 的 cfg）里也可能是硬开关：配置关掉时 getEnabled 恒 false、或整个不装，
+  // 面板/排障摘要要显示真实状态（关），不能只读 state 报「开」。
+  const scrubHistoryOn = config?.scrubHistory === false ? false : (stSettings ? stSettings.scrubHistory !== false : true)
+  const recoverOn = config?.recoverRefusal === false ? false : (stSettings ? stSettings.recoverRefusal !== false : true)
+  const salvageOn = config?.salvageReply === false ? false : (stSettings ? stSettings.salvageReply !== false : true)
+  const autoCheckUpdateOn = stSettings ? stSettings.autoCheckUpdate !== false : true
+  // 设置页「修复插件找不到提示」：默认关，只有 state.nativeRepair === true 才算开。
+  const nativeRepairOn = stSettings ? stSettings.nativeRepair === true : false
+  // 面板当前页签（4 行卡片页签里选中的那一页，存 state.panelTab）。非法值或 iOS 没设置页时回 status。
+  const panelTab = (() => {
+    const allow = ['status', 'patch', 'inject'].concat(isEmbeddedRuntime() ? [] : ['settings'])
+    const v = String(stSettings?.panelTab || 'status')
+    return allow.includes(v) ? v : 'status'
+  })()
+  snapshotForHome.panelTab = panelTab
+  const settingAutoReapplyText = autoReapplyOn
+    ? '自动重打补丁：已开启 · 引擎升级或 App 更新把补丁冲掉时，插件会在后台自动重打一遍'
+    : '自动重打补丁：已关闭 · 升级或补丁被冲掉后不会自动打，需要自己点「一键开启」'
+  // 排障摘要（keyValue 行，≤24 行）：一屏看全「排障要看的东西」。
+  const diagRows = []
+  // 面板上显示的短值版（一行一项、不换行）；长值仍在 diagRows → diagFull 完整报告里。
+  const diagShort = []
+  const addDiag = (k, v, short) => {
+    const s = String(v == null ? '' : v).replace(/\n+/g, ' ').slice(0, 180)
+    diagRows.push([k, s || '—'])
+    diagShort.push([k, String(short == null ? (s || '—') : short).replace(/\n+/g, ' ').slice(0, 24) || '—'])
+  }
+  try {
+    const scrubHookOn = typeof globalThis.__dshPurgeScrub === 'function'
+    const row94 = rows.find((r) => r.id === 94)
+    const lockFile = path.join(home, 'dsh-purge', 'patch.lock')
+    let lockText = '空闲'
+    try { if (fs.existsSync(lockFile)) lockText = '存在 ' + fs.readFileSync(lockFile, 'utf8').replace(/\s+/g, ' ').slice(0, 80) } catch { if (fs.existsSync(lockFile)) lockText = '存在' }
+    const ar = (() => { try { return readAutoReapply(home) } catch { return null } })()
+    const arText = ar ? `${ar.status || '?'}${ar.engine ? ' · ' + ar.engine : ''}${ar.applied != null ? ' · ' + ar.applied + ' 条' : ''}${ar.error ? ' · ' + String(ar.error).slice(0, 40) : ''}` : '无'
+    const us = (() => { try { return readUpdateState(home) } catch { return null } })()
+    let upText = upd || '无新版'
+    if (us && us.status === 'running') upText = `正在更新${us.to ? ' → ' + us.to : ''}`
+    else if (us && us.status === 'failed') upText = `更新失败：${String(us.error || '').slice(0, 60) || '未知'}`
+    const lastAuditLine = ((auditLines.find((n) => n && n.text && !/记每次|暂无/.test(n.text)) || {}).text || '').split('\n')[0]
+    addDiag('版本', `插件 v${RUNNING_VERSION} · 磁盘 v${diskVersion()}${versionMismatch() ? '（不一致，重启引擎）' : ''} · 原生副本${nativeStale ? (nativeStale.older ? '落后' : '更新') : '一致'}`, `v${RUNNING_VERSION}${versionMismatch() ? '（不一致）' : ''}`)
+    addDiag('引擎', `${diagEngine || '未知'} · ${p?.root || '未找到'}`, `${diagEngine || '未知'}`)
+    addDiag('安装', `${isNpmInstall() ? 'npm' : '本地/git'} · ${isEmbeddedRuntime() ? 'iOS 嵌入式' : 'Android'} · home ${home}`, `${isNpmInstall() ? 'npm' : '本地/git'} · ${isEmbeddedRuntime() ? 'iOS' : 'Android'}`)
+    addDiag('注入层', `${snap.enabled === false ? '关' : '开'} · 正文 ${snap.bytes || 0} 字节 / ${snap.chars || 0} 字 · 来源 ${snap.sourceLabel || '?'} · 变体 ${snap.variant || 'default'}`, `${snap.enabled === false ? '关' : '开'} · ${snap.bytes || 0} 字节`)
+    addDiag('模型', snap.last?.model || '（还没发过消息）', snap.last?.model || '—')
+    addDiag('压掉的官方段', (snap.last?.dropped || []).join(', ') || '无', ((snap.last?.dropped || []).join(', ') || '无').slice(0, 20))
+    addDiag('历史清洗', `${scrubHistoryOn ? '开' : '关'} · 钩子 ${scrubHookOn ? '有' : '无'} · 补丁 #94 ${row94 ? (row94.status === 'applied' ? '已生效' : row94.status) : '?'}`, scrubHistoryOn ? '开' : '关')
+    addDiag('补丁层', `${reverted && effective === 0 ? '未打' : `${effective}/${applicable}`} · 待应用 ${counts.hit || 0} · 未命中 ${counts.miss || 0} · 无目标句 ${counts.noNeedle || 0} · 文件缺失 ${counts.noFile || 0} · 包不存在 ${counts.noPkg || 0} · 部分 ${counts.partial || 0}`, `${reverted && effective === 0 ? '未打' : `${effective}/${applicable}`}`)
+    addDiag('卡死态', engineStuck ? '是（找不到可用原始备份，需重装引擎包）' : '否', engineStuck ? '是' : '否')
+    addDiag('自动重打', `${stSettings ? (stSettings.autoReapply !== false ? '开' : '关') : '开'} · 上次结果 ${arText}`, `${stSettings ? (stSettings.autoReapply !== false ? '开' : '关') : '开'}`)
+    addDiag('其他开关', `拒答续跑 ${recoverOn ? '开' : '关'} · 截断打捞 ${salvageOn ? '开' : '关'} · 自动查更新 ${autoCheckUpdateOn ? '开' : '关'}`, `续跑${recoverOn ? '开' : '关'} · 打捞${salvageOn ? '开' : '关'} · 查更新${autoCheckUpdateOn ? '开' : '关'}`)
+    addDiag('补丁锁', lockText, lockText.slice(0, 20))
+    addDiag('更新', upText, upText.slice(0, 22))
+    addDiag('上次失败', failText || '无', (failText || '无').slice(0, 22))
+    addDiag('最近操作', lastAuditLine || '无', (lastAuditLine || '无').slice(0, 22))
+  } catch (error) { addDiag('摘要', '生成失败：' + String(error?.message || error).slice(0, 80)) }
+  snapshotForHome.diagRows = diagRows
+  snapshotForHome.diagShort = diagShort
+  // 完整排障报告（复制全文用）+ 按行切成 ≤180 字的块（text 节点上限 200 字）。
+  // 长度上限：视图里的 codeBlock 与 copy 效果都限 8000 字；报告太长（补丁明细多时 purge_status
+  // 原文能到一万字以上）时截到 7800 字并注明。
+  // diagMeta 也要进快照：buildDiagView 与 viewKey 读的是快照，不是 collect 返回。
+  const diagFullRaw = ['【环境】', ...diagRows.map(([k, v]) => `  ${k}：${v}`), '', '【purge_status 原文】', diagText].join('\n')
+  const diagFull = diagFullRaw.length > 7800
+    ? diagFullRaw.slice(0, 7800) + '\n…（已截断：全文 ' + diagFullRaw.length + ' 字，超过面板上限）'
+    : diagFullRaw
+  snapshotForHome.diagMeta = diagMeta
+  snapshotForHome.diagFull = diagFull
+  const diagTextLines = (() => {
+    const out = []
+    let buf = ''
+    const flush = () => { if (buf) { out.push({ type: 'text', text: buf.slice(0, 190), style: { size: 'caption', weight: 'regular', color: 'gray' } }); buf = '' } }
+    for (const line of diagFull.split('\n')) {
+      if (buf.length + line.length + 1 > 180) flush()
+      buf += (buf ? '\n' : '') + line
+    }
+    flush()
+    return out.slice(0, 60)
+  })()
+  snapshotForHome.diagTextLines = diagTextLines
   return {
     // 有新版本时界面显示这一句；空串 = 不显示
     // 更新那一行：失败原因优先。
@@ -513,6 +722,7 @@ export function collect(home, config, opts) {
     // 「更新后没重启」不在这里说——summary 里已经有更完整的一句（磁盘是 vX、跑的是 vY、
     // 去划掉 App），再说一次是重复。
     updateText: upd || failedText,
+    failText,
     // 有更新时第 4 位是「更新」，否则是「还原补丁」——凑满 4 个不超上限
     buttonItems: (() => {
       // 引擎版本变了：主按钮只留「重读/更新」，其他按钮都没意义。
@@ -533,7 +743,7 @@ export function collect(home, config, opts) {
       // 换回来是自动的——updateText() 每次都重新读 localVersion()，
       // git pull 之后本地版本就等于远端了，这里自然返回空串。
       // 嵌入式运行时（iOS）只留两个按钮：重读/更新 + 开关注入。
-      // 「一键注入」在那边打不了补丁（引擎在 App 内部），点了只会在中途失败；
+      // 「一键开启」在那边打不了补丁（引擎在 App 内部），点了只会在中途失败；
       // 「还原补丁」根本没有备份可用。留着它们等于摆两个点了没反应的按钮。
       // 装在内存盘上：只留一个「重装」，其他按钮在这个状态下都是干扰
       if (inTemp) {
@@ -542,7 +752,7 @@ export function collect(home, config, opts) {
       const rest = embedded
         ? [{ label: '开关注入', action: 'toggle', icon: 'power' }]
         : [
-            { label: '一键注入', action: 'oneClick', icon: 'bolt' },
+            { label: '一键开启', action: 'oneClick', icon: 'bolt' },
             { label: '开关注入', action: 'toggle', icon: 'power' },
             { label: '还原补丁', action: 'patchRevert', icon: 'retry' },
           ]
@@ -562,6 +772,7 @@ export function collect(home, config, opts) {
       return [{ label: '重读', action: 'refresh', icon: 'refresh', style: 'primary' }, ...rest]
     })(),
     summary,
+    summarySub: String(summarySub || ''),
     tone: healthy ? 'good' : tone,
     // 补丁格的色调：iOS 上它永远是同一句话，给中性色就行。
     // 其它平台跟主状态行同色（正常绿、待办黄、坏了红）。
@@ -601,13 +812,21 @@ export function collect(home, config, opts) {
     patchCaption: embedded
       ? '在设置 › 权限 里选「完全权限」，操作就会直接执行，效果接近补丁层'
       : applicable > 0 && effective === applicable && !versionStale
-        ? '（手机端适用补丁已全应用，要看完整清单，让模型跑 purge_status 并报告）'
+        ? (bridgeSupportsV2(home)
+          ? '（手机端适用补丁已全应用，明细见「补丁」页）'
+          : '（手机端适用补丁已全应用，要看明细让模型跑 purge_status）')
         : '',
     // 补丁页那句：可以多说两句——「逐条清单会截断」是这一页才有的事。
     patchPageCaption: embedded
       ? '在设置 › 权限 里选「完全权限」，操作就会直接执行，效果接近补丁层'
       : applicable > 0 && effective === applicable && !versionStale
-        ? '（手机端适用补丁已全应用。下面的逐条状态是给排查用的，条目多时 App 会自己截断；要看完整清单，让模型跑 purge_status）'
+        ? '（手机端适用补丁已全应用。下面是逐条状态，按状态分成两个折叠（已应用 / 不适用，有未生效项时叫「未生效」）；想看某条补丁改的是哪个文件，可以让模型跑 purge_status）'
+        : '',
+    // 补丁页单独一行说明「最近操作记录」记什么（和上面补丁说明挤在一起太挤）。
+    patchAuditHint: embedded
+      ? ''
+      : bridgeSupportsV2(home)
+        ? '最近操作记录记的是每次打补丁 / 还原补丁的时间、动作、成败与条数；这里只显示最近 6 条，完整记录跑 /purge audit'
         : '',
     // —— 下面四个字段给「补丁 / 注入」两个页签用，状态页不读它们 ——
     patchDetail: embedded
@@ -621,6 +840,12 @@ export function collect(home, config, opts) {
     // 逐条明细：补丁页把所有补丁都列出来（用户要「直接显示全部」），
     // 状态用中文，一行一条，按补丁编号排。85 条也照列，App 里能滚动。
     patchLines: patchLinesData,
+    // v2 面板「补丁」页折叠头的标题（collapsible 的 label 走 binding，data 里必须有）。
+    patchFoldLabel: embedded ? '补丁明细' : `补丁明细 ${rows.length} 条`,
+    // 补丁页两个分组折叠的标题：已应用 / 不适用（有未生效项时叫「未生效」）。
+    patchAppliedFoldLabel: embedded ? '补丁明细' : `已应用 ${counts.applied} 条`,
+    patchOtherFoldLabel: embedded ? '其他' : (rows.every((r) => r.status === 'applied' || r.status === 'no_pkg')
+      ? `不适用 ${counts.noPkg ?? 0} 条` : `未生效 ${rows.length - counts.applied} 条`),
     // 关掉注入时，说清后果：正文不再注入，模型的官方身份句就回去了。
     // 只写「注入关」用户不知道意味着什么，会以为只是面板上的一个开关。
     injectInfo: snap.enabled === false
@@ -634,11 +859,29 @@ export function collect(home, config, opts) {
     injectPct: snap.enabled === false
       ? ''
       : `注入正文在 1M 上下文里占 ${(((snap.bytes || 0) / 2) / 10_000).toFixed(1)}%`,
+    // 「设置」页签：自动重打补丁开关。
+    panelTab,
+    // 排障的大字段（diagText / diagFull / diagTextLines / diagRows）只留在快照里给 diag 视图用，
+    // 不进面板数据：数据推送上限 32768 字节，补丁明细多的时候整份数据会被桥接拒收，
+    // 连状态页和设置页的绑定一起不更新。
+    diagMeta,
+    diagShort,
+    autoReapplyOn,
+    scrubHistoryOn,
+    recoverOn,
+    salvageOn,
+    autoCheckUpdateOn,
+    nativeRepairOn,
+    settingAutoReapplyText,
 
     // 段位表：换模型后注入有没有用，取决于对方在 system 里塞了什么。
     // 破甲只压掉标了 true 的三段，其余原样保留——所以同一份正文，
     // 在塞了很多固定内容的厂商上效果会被稀释，在几乎不塞的厂商上就是全文生效。
     layerLines: layerLinesData,
+    // v2 面板「注入」页折叠头的标题。
+    injectFoldLabel: '注入说明与层级表',
+    // 补丁页「最近操作记录」折叠头（ops-audit.jsonl 最近 6 条）。
+    auditFoldLabel: '最近操作记录',
     // 状态页底部的独立按钮区：只放「隐藏警告条」，点过就不再出现。
     // 底部按钮：正常态才有「更新」（有新版且不在更新中才高亮）；
     // 「隐藏警告条」只在状态条确实在显示时才出现——没有可隐藏的东西却摆着它，
@@ -654,6 +897,9 @@ export function collect(home, config, opts) {
             : { label: '更新', action: 'update', icon: 'download', style: 'plain' }]
         : []),
       ...(alertVisible ? [{ label: '隐藏警告条', action: 'hideAlert', icon: 'x' }] : []),
+      // 还原找不到可用备份、引擎里又留着一批已打补丁的文件（上次补丁失败原因里提到重装引擎）时，
+      // 给一个「重装引擎」按钮：点了把让模型去重装引擎包的指引放进输入框（插件自己做不到重装引擎包）。
+      ...(engineStuck || /重装引擎/.test(failText) ? [{ label: '重装引擎', action: 'engineReinstall', icon: 'download', style: 'primary' }] : []),
     ],
     // 异常 = 引擎被 App 更新覆盖过（补丁层被冲掉），或注入层被关掉。
     // 状态条只在异常时现身，正常时发空串自己隐藏。
@@ -664,7 +910,7 @@ export function collect(home, config, opts) {
     // 的文案，一旦别处（新版本面板、调试输出、缓存）直接读这个字段，就会正常状态也冒红条。
     alertText: !healthy
       // 版本不一致单独一档：它不是「坏了」，是「看到的不是现在跑的」。
-      // 落到下面「破甲异常」那句会让人去点一键注入/还原补丁，白折腾一场——
+      // 落到下面「破甲异常」那句会让人去点一键开启/还原补丁，白折腾一场——
       // 唯一有效动作是重启。平板实测过这条：更新完状态条跳「破甲异常 · 点开处理」，
       // 点进去却是「还没重启」，两句话对不上。
       ? snap.engineAutoOff
@@ -680,7 +926,9 @@ export function collect(home, config, opts) {
             ? '破甲未工作 · 点开修复'
             : injectOff
               ? '破甲已关 · 点开恢复'
-              : '破甲异常 · 点开处理'
+              : engineStuck
+                ? '补丁备份没了 · 点开处理'
+                : '破甲异常 · 点开处理'
       : '',
 
   }
@@ -771,14 +1019,18 @@ export function buildView(home, rootOverride) {
       ],
     }
   }
-  // 正常态：拆成三个页签（v2 tabs）。状态页保持原样——用户最常看的就是那一页；
-  // 补丁 / 注入 / 关于 各自独立，需要细节的人点进去，不需要的人不用被数字糊一脸。
+  // 正常态：拆成四个页签（v2 tabs）。状态页保持原样——用户最常看的就是那一页；
+  // 补丁 / 注入 / 设置 各自独立，需要细节的人点进去，不需要的人不用被数字糊一脸。
   const statusPage = [
       // 一句话总状态。正常时是绿的「破甲正常工作」，出问题时是「怎么了 + 该点哪个」。
       { type: 'callout', tone: { $: 'data.tone' }, text: { $: 'data.summary' } },
+      // 主标题下面一行小字：健康时是「破甲能力完全正常」，其它状态空串、不留节点。
+      ...(last.summarySub ? [{ type: 'text', text: last.summarySub, style: { size: 'caption', weight: 'regular', color: 'gray' } }] : []),
       // 有更新或更新失败时才有这一行。空串时不留节点——v2 的 text 空串也占高度，
       // 会在这句和「补丁」之间多出一块空白（用户报过）。
       ...(last.updateText ? [{ type: 'text', text: last.updateText, tone: 'warn' }] : []),
+      // 最近一次补丁操作失败的原因（toast 丢了也要看得到）。成功一次后自动消失。
+      ...(last.failText ? [{ type: 'text', text: last.failText, tone: 'warn' }] : []),
       // 补丁：分子只算真改过文件的，#2/#3 这种「markers 就是原版文案」的反向补丁不算。
       //
       // caption 只在全打上时出现（见 collect 里的 patchCaption）：说明「手机端适用的
@@ -813,34 +1065,111 @@ export function buildView(home, rootOverride) {
       children: [...statusPage],
     }
   }
-  return {
-    v: 2,
-    type: 'tabs',
-    // 不写 title：App 外层已经有一行「破甲状态」，再写一次既重复又占宽。
-    // 也不写 accent：v2 组件里它会改掉按钮/callout 的配色，实测不如 v1 的默认样式。
-    items: [
-      { label: '状态', children: statusPage },
+  // v2 页签：App 自带 tabs 是下划线样式、改不了；改用 4 行卡片（每行 stack 套 list）。
+  // 点击后由 action switchTab 写 state.panelTab 并返回 refresh 让 App 重取视图，所以这里只放当前页。
+  const allTabs = [
+      { id: 'status', label: '状态', children: statusPage },
       {
+        id: 'patch',
         label: '补丁',
         children: [
           { type: 'callout', tone: { $: 'data.patchTone' }, text: { $: 'data.patchDetail' } },
           { type: 'text', text: { $: 'data.patchPageCaption' } },
+          { type: 'text', text: { $: 'data.patchAuditHint' } },
           { type: 'divider' },
-          // 静态展开：第一次渲染时 collect 还没跑过，这里是空数组；
-          // 数据 push 上来后 App 会重绘，届时就是完整明细。
-          ...last.patchLines,
+          // v2 的 collapsible：明细按状态分两组、各自默认收起（已应用 / 不适用或未生效）。
+          // 第一次渲染时 collect 还没跑过，组为空——这时不放折叠头，数据 push 上来重绘后再出现。
+          ...(last.patchAppliedLines?.length ? [{ type: 'collapsible', label: { $: 'data.patchAppliedFoldLabel' }, expanded: false, children: last.patchAppliedLines }] : []),
+          ...(last.patchOtherLines?.length ? [{ type: 'collapsible', label: { $: 'data.patchOtherFoldLabel' }, expanded: false, children: last.patchOtherLines }] : []),
+          // 最近操作记录（来自 ops-audit.jsonl，最多 6 条）。空就不放折叠头。
+          ...(last.auditLines?.length ? [{ type: 'collapsible', label: { $: 'data.auditFoldLabel' }, expanded: false, children: last.auditLines }] : []),
         ],
       },
       {
+        id: 'inject',
         label: '注入',
         children: [
           { type: 'text', text: { $: 'data.injectInfo' }, tone: { $: 'data.injectTone' } },
           { type: 'text', text: { $: 'data.injectPct' }, style: { size: 'caption', weight: 'regular', color: 'blue' } },
-          ...last.layerLines,
+          ...(last.layerLines.length ? [{ type: 'collapsible', label: { $: 'data.injectFoldLabel' }, expanded: false, children: last.layerLines }] : []),
         ],
       },
+      // 嵌入式运行时（iOS）没有补丁层、按钮区也没有「一键开启」——设置页不显示。
+      ...(!isEmbeddedRuntime() ? [{
+        id: 'settings',
+        label: '设置',
+        children: [
+          // 原生开关（v2 的 toggle）：绑 data.*，拨动时 App 发 invoke、新值在 event.value 里。
+          { type: 'toggle', label: '自动重打补丁', bind: 'data.autoReapplyOn', onChange: { id: 'setAutoReapply' } },
+          { type: 'text', text: { $: 'data.settingAutoReapplyText' }, style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'toggle', label: '历史清洗', bind: 'data.scrubHistoryOn', onChange: { id: 'setScrubHistory' } },
+          { type: 'text', text: '历史清洗：把历史里作废的拒绝回复改写掉，避免模型模仿（只改发给模型的那份，不动会话记录）', style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'toggle', label: '拒答续跑', bind: 'data.recoverOn', onChange: { id: 'setRecover' } },
+          { type: 'text', text: '拒答续跑：模型以拒绝收工时自动追一句让它继续', style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'toggle', label: '截断回复打捞', bind: 'data.salvageOn', onChange: { id: 'setSalvage' } },
+          { type: 'text', text: '截断回复打捞：回复被内容过滤截断时，把已生成的内容补写回来', style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'toggle', label: '自动检查更新', bind: 'data.autoCheckUpdateOn', onChange: { id: 'setAutoCheckUpdate' } },
+          { type: 'text', text: '自动检查更新：打开面板时，距上次检查超过 6 小时才在后台问一次有没有新版（关掉后仍可点「重读」手动查）', style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'toggle', label: '修复插件找不到提示', bind: 'data.nativeRepairOn', onChange: { id: 'setNativeRepair' } },
+          { type: 'text', text: '修复插件找不到提示：App 的「全部功能 → 插件 → 破甲」里显示「原生面板有误」时用这个修（启动时插件还没注册好，App 会报「插件已停用或找不到 /runtime/purge-alert」）。打开后启动时会多等几次桥接、反复补注册并定时刷新；默认关，开启后需要上滑划掉 App 再打开才会生效', style: { size: 'caption', weight: 'regular', color: 'gray' } },
+          { type: 'actions', items: [{ label: '打开排障输出', icon: 'bug', action: 'openDiag' }] },
+        ],
+      }] : []),
+  ]
+  // 当前页从 state 读（不读 last 快照：写 state 后还没 collect 时 buildView 也要认新页）。
+  let curTabId = 'status'
+  try {
+    // 与 collect/switchTab 用同一份合法值：iOS 没有 settings，state 里残留的 settings 要回退 status，
+    // 不然 allTabs 里找不到它、页签三行全不高亮。
+    const allowTab = ['status', 'patch', 'inject'].concat(isEmbeddedRuntime() ? [] : ['settings'])
+    const cur = String(readState(home).panelTab || 'status')
+    curTabId = allowTab.includes(cur) ? cur : 'status'
+  } catch { /* 读不到按状态页 */ }
+  const curTab = allTabs.find((t) => t.id === curTabId) || allTabs[0]
+  return {
+    v: 2,
+    type: 'stack',
+    children: [
+      // 页签：4 行卡片，每行是 stack（带样式）里包一个 list（图标 + 标题 + 副标题 + 箭头，整行可点切页）。
+      // 当前页那一行给外层 stack 加 style（tinted 蓝底）——点谁谁整行变底色，比只染图标明显。
+      // 不能把 style 直接放 list 上：校验提示「此样式仅用于 stack 和 row」，所以套一层 stack。
+      // 副标题直接用 collect 现成字段（不另加数据）。
+      ...allTabs.map((t) => ({
+        type: 'stack',
+        style: curTabId === t.id ? { card: 'tinted', background: 'blue' } : { card: 'plain' },
+        children: [{ type: 'list', items: [{ title: t.label, subtitle: t.id === 'status' ? { $: 'data.summary' } : t.id === 'patch' ? { $: 'data.patchDetail' } : t.id === 'inject' ? { $: 'data.injectInfo' } : '开关与偏好', icon: t.id === 'status' ? 'summary' : t.id === 'patch' ? 'puzzle' : t.id === 'inject' ? 'bolt' : 'wrench', action: { id: 'switchTab', args: { tab: t.id } } }] }],
+      })),
+      ...curTab.children,
     ],
   }
+}
+
+/** 排障输出面板视图：v2 是说明小字 + 按钮 + 短摘要 keyValue + 两个折叠（最近操作记录 / 完整报告里的 codeBlock）；老桥接退回纯文本块。 */
+export function buildDiagView(home) {
+  let v2 = false
+  try { v2 = bridgeSupportsV2(home) } catch { v2 = false }
+  const last = lastOf(home) || {}
+  const meta = { type: 'text', text: last.diagMeta || '', style: { size: 'caption', weight: 'regular', color: 'gray' } }
+  const acts = { type: 'actions', items: [
+    { label: '刷新', action: 'diagRefresh', icon: 'refresh' },
+    { label: '复制全文', action: 'diagCopy', icon: 'copy' },
+  ] }
+  const kv = { type: 'keyValue', items: Array.isArray(last.diagShort) && last.diagShort.length ? last.diagShort : (Array.isArray(last.diagRows) && last.diagRows.length ? last.diagRows : [['状态', '正在计算…']]) }
+  const reportLines = Array.isArray(last.diagTextLines) && last.diagTextLines.length ? last.diagTextLines : [{ type: 'text', text: '（正在计算…）' }]
+  // 全部用静态节点：内容变化由 push 的 refreshPanelView（go.refresh('diag')）重建 view。
+  // 完整报告用 codeBlock（App 里可拖动看）；内容 = 排障摘要 + purge_status 同源原文。
+  if (v2) {
+    // 排版：顶部说明小字 + 按钮 → 短值摘要（一行一项）→ 两个默认收起的折叠（最近操作记录 / 完整报告）。
+    // 原来把 15 行长值 keyValue 和整份 codeBlock 全摊开，右列被长路径挤成好几行又长又乱。
+    return { v: 2, type: 'stack', title: '排障输出', children: [
+      meta,
+      acts,
+      kv,
+      ...(Array.isArray(last.auditLines) && last.auditLines.length ? [{ type: 'collapsible', label: '最近操作记录', expanded: false, children: last.auditLines }] : []),
+      ...(last.diagFull || last.diagText ? [{ type: 'collapsible', label: '完整报告', expanded: false, children: [{ type: 'codeBlock', code: String(last.diagFull || last.diagText || ''), language: 'text' }] }] : []),
+    ] }
+  }
+  return { v: 1, type: 'stack', title: '排障输出', children: [meta, kv, ...reportLines.map((n) => ({ type: 'text', text: n.text })), acts] }
 }
 
 /** 注册状态条与面板；桥接不存在（网页版、纯终端）时静默跳过。
@@ -848,6 +1177,12 @@ export function buildView(home, rootOverride) {
  * 注册的面一起清掉且不重跑回调（实测注册后 339ms 被清空，之后没人补回来）。 */
 export function installDshGo(ctx, deps) {
   const { home, config, warn } = deps
+  // 「重装引擎」指引：引擎根取实际路径（config.aiRoot 优先，退 detectRoot 的候选）。
+  const reinstallPrompt = () => {
+    let root = ''
+    try { root = String(config?.aiRoot || '') || detectRoot() } catch { /* 读不到就用默认路径 */ }
+    return engineReinstallPrompt(root)
+  }
   // ctx.get(name, false) 是 cordis 里唯一「不声明 inject 也能拿服务」的口子：
   // 直接写 ctx.dshGo 会抛 cannot get property "dshGo" without inject，
   // 而声明进顶层 inject 又会让没有桥接的宿主（网页版、纯终端）整个插件不加载。
@@ -877,6 +1212,38 @@ export function installDshGo(ctx, deps) {
   // 见 makeSendOnce 的说明：内容没变就不发，正常态彻底静默。
   const sendOnce = makeSendOnce()
 
+  // App 的 view 端点只在「打开面板」或收到 stale 通知时才会重取；data 绑定只更新 data.* 字段。
+  // 折叠里的静态内容（补丁明细、注入说明、最近操作记录）要更新，得主动叫桥接 refresh 一次。
+  // 页签默认回「状态」页：App 自己来取视图（打开面板，不是我们对 refresh 的响应）就一律回状态页。
+  // switchTab 与 refreshPanelView 会登记「这次 view 请求是给哪一页的」，3 秒内有效
+  //（App 对同一个 refresh 可能连续取两次视图，都算同一次切页/刷新）。
+  let expectTab = ''
+  let expectUntil = 0
+  const expectViewFor = (tab) => {
+    expectTab = String(tab || 'status')
+    expectUntil = Date.now() + 3000
+  }
+  const viewForApp = () => {
+    try {
+      if (expectTab && Date.now() <= expectUntil) {
+        if (readState(home).panelTab !== expectTab) writeState(home, { panelTab: expectTab })
+        return buildView(home)
+      }
+      // 没有登记：App 打开面板来取视图 → 把记住的页签清回状态页。
+      if (readState(home).panelTab !== 'status') writeState(home, { panelTab: 'status' })
+    } catch { /* 读写失败也照常出视图 */ }
+    return buildView(home)
+  }
+  const refreshPanelView = () => {
+    try { expectViewFor(readState(home).panelTab || 'status') } catch { expectViewFor('status') }
+    try {
+      if (go && typeof go.refresh === 'function') {
+        go.refresh(PANEL_ID)
+        go.refresh('diag')
+      }
+    } catch { /* 老桥接没有 refresh */ }
+  }
+
   const push = (force = false) => {
     const now = Date.now()
     // force：状态刚被改过（toggle / oneClick / patchRevert），必须重新算。
@@ -893,6 +1260,18 @@ export function installDshGo(ctx, deps) {
       }
       return
     }
+    // collect 会重建 lastByHome 里的快照：view() 里的静态内容（折叠 children、updateText 行）
+    // 全取快照，data 绑定更新不会重建 view——任一静态内容有变化就得让 App 重取一次 view。
+    const viewKey = (snap) => (snap ? JSON.stringify([
+      snap.updateText || '', snap.failText || '', snap.auditLines || [], snap.patchAppliedLines || [],
+      snap.patchOtherLines || [], snap.layerLines || [], snap.patchLines || [],
+      snap.summarySub || '', snap.diagText || '', snap.diagMeta || '', snap.diagFull || '',
+      JSON.stringify(snap.diagShort || []), JSON.stringify(snap.diagRows || []),
+      // panelTab 不放这里：切页靠 action 返回 {refresh:true} 主动重取；
+      // 放进来会让切页后下一次定时 push 又发现 key 变了、再 refresh 一次（多余的转圈）。
+    ]) : '')
+    const prevSnap = lastByHome.get(home)
+    const prevViewKey = viewKey(prevSnap)
     let data
     try {
       data = collect(home, config)
@@ -909,6 +1288,11 @@ export function installDshGo(ctx, deps) {
     for (const emit of [...stripEmitters]) {
       sendOnce(emit, data.alert ? { text: data.alertText, icon: 'warning', tone: 'warn' } : { text: '' })
     }
+    // 操作记录变了（或按钮动作 force 刷新）→ 让 App 重取一次 view，
+    // 折叠里的静态内容（最近操作记录等）才会跟着更新；data 绑定那条路只管字段。
+    const nowSnap = lastByHome.get(home)
+    const nextViewKey = viewKey(nowSnap)
+    if (force || nextViewKey !== prevViewKey) refreshPanelView()
   }
 
   if (typeof go.strip === 'function') {
@@ -937,16 +1321,47 @@ export function installDshGo(ctx, deps) {
     }
   }
 
+  // 设置页布尔开关的通用处理：event.value（布尔）写 state；没带值（老 App）时按当前值取反。
+  // 控件的新值：App 可能直接给值（event.value），也可能包成 args 对象 { value: … }（options/confirm 那样）。
+  // 两种都认——只认裸值会把 { value: 'inject' } 变成 '[object Object]'，切页静默失败。
+  const controlValue = (event) => {
+    const raw = event?.value
+    const v = raw && typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw ? raw.value : raw
+    return Array.isArray(v) ? v[0] : v
+  }
+  const setBool = (key, event, onText, offText, bindKey, extraPatch) => {
+    try {
+      const cur = readState(home)
+      const curOn = cur[key] !== false
+      const val = controlValue(event)
+      const next = typeof val === 'boolean' ? val : !curOn
+      writeState(home, { [key]: next })
+      // 切开关不做扫盘（切页/拨开关要秒回，扫盘留给 30 秒定时器）；patch 把绑定字段和说明文字对齐新值。
+      return { toast: next ? onText : offText, ...(bindKey || extraPatch ? { patch: { ...(bindKey ? { [bindKey]: next } : {}), ...(typeof extraPatch === "function" ? extraPatch(next) : (extraPatch || {})) } } : {}) }
+    } catch (error) {
+      return { toast: `切换失败：${String(error?.message || error).slice(0, 24)}` }
+    }
+  }
+
   if (typeof go.panel === 'function') {
     try {
       cleanups.push(go.panel(PANEL_ID, {
-        view: () => buildView(home),
+        view: viewForApp,
         data: (scope, emit) => {
           panelEmitters.add(emit)
-          const first = setTimeout(push, 0)
+          // 每次打开面板都回到「状态」页：不记住上次退出时停在哪一页。
+          // data 回调在面板打开（订阅）时调用；把 panelTab 写回 status 后 force push 一次，
+          // 里面的 refreshPanelView 会让 App 重取视图（否则可能还沿用打开时那份旧视图）。
+          let resetTab = false
+          try {
+            const curTab = readState(home).panelTab
+            if (curTab && curTab !== 'status') { writeState(home, { panelTab: 'status' }); resetTab = true }
+          } catch { /* 读不到就不动 */ }
+          const first = setTimeout(() => push(resetTab), 0)
           // 缓存过期就去查一次更新；查完再推一次让界面刷出来。
           // 不 await：网络慢时面板不能跟着卡住。查失败静默，界面上什么都不显示。
-          if (stale()) checkUpdate().then(() => push()).catch(() => {})
+          // 「自动检查更新」关掉后，面板打开时不再后台问新版（点「重读」仍会手动查）。
+          try { if (readState(home).autoCheckUpdate !== false && stale()) checkUpdate().then(() => push()).catch(() => {}) } catch { /* 读不到状态就不自动查 */ }
           if (typeof first.unref === 'function') first.unref()
           timers.add(first)
           const timer = setInterval(push, REFRESH_MS)
@@ -959,21 +1374,73 @@ export function installDshGo(ctx, deps) {
           }
         },
         actions: {
+          // 设置页的原生开关（view 里的 toggle）：拨动时 App 发 invoke，新值在 event.value 里；
+          // 写 state.autoReapply 后立即 push 刷新。没带 value（老 App）时退回按当前值取反。
+          setAutoReapply: (_arg, event) => setBool('autoReapply', event, '已开启自动重打补丁', '已关闭自动重打补丁', 'autoReapplyOn', (next) => ({ settingAutoReapplyText: next ? '自动重打补丁：已开启 · 引擎升级或 App 更新把补丁冲掉时，插件会在后台自动重打一遍' : '自动重打补丁：已关闭 · 升级或补丁被冲掉后不会自动打，需要自己点「一键开启」' })),
+          // 其余四个设置页开关共用：读 event.value（布尔）写 state；没带值时按当前值取反。
+          setScrubHistory: (_a, ev) => setBool('scrubHistory', ev, '历史清洗已开', '历史清洗已关', 'scrubHistoryOn'),
+          setRecover: (_a, ev) => setBool('recoverRefusal', ev, '拒答续跑已开', '拒答续跑已关', 'recoverOn'),
+          setSalvage: (_a, ev) => setBool('salvageReply', ev, '截断回复打捞已开', '截断回复打捞已关', 'salvageOn'),
+          setAutoCheckUpdate: (_a, ev) => setBool('autoCheckUpdate', ev, '自动检查更新已开', '自动检查更新已关', 'autoCheckUpdateOn'),
+          setNativeRepair: (_a, ev) => setBool('nativeRepair', ev, '已开启修复插件找不到提示（上滑划掉 App 再打开生效）', '已关闭修复插件找不到提示（上滑划掉 App 再打开生效）', 'nativeRepairOn'),
+          // 设置页的跳转按钮：打开第二个面板（排障输出）。
+          openDiag: () => ({ open: 'panel:diag' }),
+          // 顶部卡片页签切换：写 state.panelTab + 登记 expectViewFor(v)，再返回 refresh 让 App 重取视图（不扫盘）。
+          switchTab: (_arg, event) => {
+            try {
+              // 按钮的 args 走 event.value = { tab: 'patch' }；输入控件的老写法（字符串或 { value }）也认。
+              const cv = controlValue(event)
+              const v = String(cv && typeof cv === 'object' ? (cv.tab || cv.value || '') : (cv ?? ''))
+              const allow = ['status', 'patch', 'inject'].concat(isEmbeddedRuntime() ? [] : ['settings'])
+              if (!allow.includes(v)) return {}
+              writeState(home, { panelTab: v })
+              expectViewFor(v)
+              // 切页不扫盘（扫盘会卡住后面取 view 的请求，点了半天才换页）；
+              // refresh 让 App 重取视图（buildView 读 state.panelTab 出新页），patch 对齐 data。
+              return { refresh: true, patch: { panelTab: v } }
+            } catch (error) {
+              return { toast: `切换失败：${String(error?.message || error).slice(0, 18)}` }
+            }
+          },
+          // 旧按钮式翻转（设置页改成 toggle 后不再显示，保留兼容）。
+          // 设置页的「自动重打补丁」开关：写 state.autoReapply（默认开）。
+          // 关掉后：引擎升级、或 App 更新把补丁冲掉时，都不再后台自动打，改为用户自己点「一键开启」。
+          toggleAutoReapply: () => {
+            try {
+              const cur = readState(home)
+              const next = cur.autoReapply === false
+              writeState(home, { autoReapply: next })
+              setTimeout(() => { try { push(true) } catch { /* 下一拍定时器会再推 */ } }, 0)
+              return { toast: next ? '已开启自动重打补丁' : '已关闭自动重打补丁' }
+            } catch (error) {
+              return { toast: `切换失败：${String(error?.message || error).slice(0, 24)}` }
+            }
+          },
+          // 「重装引擎」：插件做不到自己重装引擎包（要调 npm 重装整包），所以把让模型去做这件事的
+          // 指引放进输入框（不自动发送）——用户点发送后由模型按 README 第 6 章重装引擎包。
+          // 触发入口：状态页「重装引擎」按钮，以及「一键开启」「还原补丁」失败且原因是要重装引擎时。
+          engineReinstall: () => ({
+            insert: reinstallPrompt(),
+            toast: '重装引擎的指引已放进输入框，点发送就会执行',
+          }),
           // 面板按钮回调的同步超时只有 3 秒（原生界面诊断页那条「点按 3 秒后才返回」就是它）。
           // 能在 3 秒内做完的就同步做、同步返回；接原生界面那几步必须用 deferred
           // （同步返回会撞超时），但 deferred 有硬上限：label ≤16 字、timeoutMs ≤60s、并发 ≤2，
           // 超了原生界面会直接拒绝——加新的 deferred 之前先看这三条。
           refresh: () => {
+            // 用户点了「重读」= 已经看过那条「已随引擎 X 自动重打 N 条补丁」提示了：
+            // 清掉自动重打的结果文件，摘要里这句话跟着消失（running 的不清）。
+            try { clearAutoReapplyResult(home) } catch { /* 清不掉不影响重读 */ }
             // 「重读」不只是重扫补丁，还要重新问一次远端有没有新版：
             // 版本缓存 6 小时，不主动查的话，用户刚更新完想确认「还有没有下一个」，
             // 面板会一直显示旧结论。查完再推一次，按钮跟着变。
             invalidatePatches()
             try { clearUpdateCache() } catch { /* 清不掉就按缓存走 */ }
-            checkUpdate().then(() => push()).catch(() => {})
-            push()
+            checkUpdate().then(() => push(true)).catch(() => {})
+            push(true)
             return { toast: '已重读' }
           },
-          // 一键注入：两层一起拉起来——打开提示词注入 + 把补丁打上。
+          // 一键开启：两层一起拉起来——打开提示词注入 + 把补丁打上。
           // 打补丁很慢，所以整段放进 result；两层本来就正常时直接说「无需再打」。
           // 打补丁要扫整个引擎包目录、改最多 47 个文件、每个文件还要 node --check，
           // 手机上十几秒起步，必须用 deferred（同步返回会撞 3 秒超时）。
@@ -1001,7 +1468,7 @@ export function installDshGo(ctx, deps) {
                   }
                   return { toast: '已取消，什么都没做' }
                 }
-                const r = patchApply(home, { root: config?.aiRoot })
+                const r = patchApply(home, { root: config?.aiRoot, by: 'panel' })
                 invalidatePatches()
                 push(true)
                 // 打完再看一眼：这十几秒里 App 可能已经放弃等这次调用了（点取消、
@@ -1009,7 +1476,15 @@ export function installDshGo(ctx, deps) {
                 // 发生了什么——实测表现就是「点注入有时跳提示有时不跳」，而且慢的那次更容易不跳。
                 // 所以这里不再返回空，改为说明「已完成但界面没等到」。
                 if (signal?.aborted) return { toast: wasEnabled ? '补丁已打上，界面没等到回话，重开面板看状态' : '注入已开，补丁已打上，界面没等到回话' }
-                if (!r?.ok) return { toast: `补丁失败：${String(r?.errors?.[0]?.error || '未知').slice(0, 24)}` }
+                if (!r?.ok) {
+                  // 和 patchRevert 同一个口径：有些失败（比如引擎缺包）只写 reason、errors 是空的，
+                  // 只读 errors 会弹「补丁失败：未知」，真实原因和重装指引都丢了。
+                  const why = String(r?.reason || r?.errors?.[0]?.error || '未知')
+                  // 引擎里还留着补丁 / 备份不可用这类要重装引擎包的失败：把重装指引放进输入框。
+                  // 「彻底回到干净状态」那句说的是已还原干净、重装只是事后可选项——不算要重装。
+                  if (why.includes('重装引擎') && !why.includes('彻底回到干净状态')) return { insert: reinstallPrompt(), toast: '补丁失败：' + why.slice(0, 20) + '（重装指引已放进输入框）' }
+                  return { toast: `补丁失败：${why.slice(0, 24)}` }
+                }
                 // 四种组合各说各的：既要报「做了什么」，也要报「跳过了什么」。
                 // 只说做了的那半句会让人以为另一半没管——之前两种完全不同的状态弹同一句话。
                 //   wasEnabled = 点之前注入层开没开
@@ -1053,13 +1528,13 @@ export function installDshGo(ctx, deps) {
               return { toast: `隐藏失败：${String(error?.message || error).slice(0, 20)}` }
             }
           },
-          // 当前四个按钮里没有「应用补丁」——它被「一键注入」取代了（上限 4 个）。
+          // 当前四个按钮里没有「应用补丁」——它被「一键开启」取代了（上限 4 个）。
           // 留着给以后加按钮用，同样走 deferred。
           patchApply: () => ({
             pending: { label: '正在打补丁…', timeoutMs: 60000 },
             result: async () => {
               try {
-                const r = patchApply(home, { root: config?.aiRoot })
+                const r = patchApply(home, { root: config?.aiRoot, by: 'panel' })
                 invalidatePatches()
                 push(true)
                 return { toast: r?.ok ? `已应用 ${r.applied ?? 0} 个补丁` : `应用失败：${String(r?.errors?.[0]?.error || '未知').slice(0, 20)}` }
@@ -1250,6 +1725,13 @@ export function installDshGo(ctx, deps) {
             // 每次点击时现判：副本落后就走同步分支，不拉代码。
             // 这个判断必须在函数体里——放外面会被 IIFE 定格成注册那一刻的结论。
             if (!isEmbeddedRuntime() && nativeMismatch(home)) return runNativeSync()
+            // 没有新版（或正在更新）：同步回一句就完事，别进 deferred——
+            // 进了 deferred 每点一次都会弹一下「正在启动…」的加载条，连点更是一直挂在那。
+            // 这两个判断在 result 里也有（兜底并发），这里只是提前到同步阶段。
+            if (isUpdating(home)) return { toast: '正在更新，请稍候' }
+            let hasNew = true
+            try { hasNew = /有新版本/.test(String(updateText() || '')) } catch { /* 读不到就当有新版 */ }
+            if (!hasNew) return { toast: '已是最新，无需更新' }
             return {
             // 这里只等「起后台进程」这一件事：实测 150 毫秒就返回。
             // 以前写 55 秒是在等整个更新跑完，那才会被 App 判超时。
@@ -1444,14 +1926,14 @@ export function installDshGo(ctx, deps) {
               if (signal?.aborted) return { toast: '已取消，什么都没做' }
               try {
                 const before = patchSnapshot(config?.aiRoot).rows.filter((x) => x.status === 'applied').length
-                const r = patchRevert(home, { root: config?.aiRoot })
+                const r = patchRevert(home, { root: config?.aiRoot, by: 'panel' })
                 invalidatePatches()
                 const after = patchSnapshot(config?.aiRoot).rows.filter((x) => x.status === 'applied').length
                 push(true)
                 if (r?.ok) {
                   // 备份里可能只有「尝试过但没打上」的文件（写回去内容一样），
                   // 这时已生效条数不会变——别说「已还原」让人以为补丁撤了。
-                  const base = after === before ? '没有可回退的补丁（不是本插件打的）' : `已还原 ${r.restored ?? 0} 个文件`
+                  const base = after === before ? '没有可回退的补丁（不是本插件打的）' : `已还原${r.restored ?? 0}个文件，回到未打补丁状态`
                   // restore 会带 warnings（App 版本变化、root 不一致、老备份没记版本）。
                   // 之前只把 warnings 传到 ops 就断了，面板从来不看——用户看不到任何提示。
                   // toast 有字数限制，只带第一条、且截短。
@@ -1469,7 +1951,7 @@ export function installDshGo(ctx, deps) {
                   return { toast: '引擎版本没适配，别注入（可能崩），看 README 第 6 章' }
                 }
                 if (kind === 'engine_supported') {
-                  return { toast: '引擎版本已适配，点「一键注入」重打一次就行' }
+                  return { toast: '引擎版本已适配，点「一键开启」重打一次就行' }
                 }
                 // app_changed 这个 kind 已经不会出现了：restore 现在把 App 版本差异当警告、
                 // 不再算错误（见 patches/lib/core.mjs 里 appMismatch 那段注释）。
@@ -1482,9 +1964,12 @@ export function installDshGo(ctx, deps) {
                 const why = String(r?.reason || r?.errors?.[0]?.error || '没拿到原因，跑 sh install-go.sh --dry 看当前状态')
                 if (why.includes('没有可还原') || why.includes('备份目录为空')) {
                   // 没有备份说明这台机器从没打过补丁（--plugin-only 装的就是这样）。
-                  // 原来那句"先点一键注入打一次"把人往反方向劝：用户选的就是不打。
-                  return { toast: '没打过补丁，没有可还原的内容。想用补丁层再点「一键注入」' }
+                  // 原来那句"先点一键开启打一次"把人往反方向劝：用户选的就是不打。
+                  return { toast: '没打过补丁，没有可还原的内容。想用补丁层再点「一键开启」' }
                 }
+                // 要重装引擎包的那种失败（找不到可用备份、引擎里还留着补丁）：把重装指引放进输入框。
+                // 「彻底回到干净状态」那句是 residue===0 已撤干净时的事后可选项——不算要重装。
+                if (why.includes('重装引擎') && !why.includes('彻底回到干净状态')) return { insert: reinstallPrompt(), toast: '还原失败：' + why.slice(0, 18) + '（重装指引已放进输入框）' }
                 // 桥接 toast 上限 40 字，前面「还原失败：」占 5 个，正文留 30。
                 return { toast: `还原失败：${why.slice(0, 30)}` }
               } catch (error) {
@@ -1497,6 +1982,42 @@ export function installDshGo(ctx, deps) {
       registered.push(`panel:${PANEL_ID}`)
     } catch (error) {
       warn(`面板注册失败：${error?.message || error}`)
+    }
+    // 第二个面板：排障输出（只读，显示 purge_status 同源文本；不经过模型）。
+    try {
+      cleanups.push(go.panel('diag', {
+        view: () => buildDiagView(home),
+        data: (scope, emit) => {
+          panelEmitters.add(emit)
+          const first = setTimeout(push, 0)
+          if (typeof first.unref === 'function') first.unref()
+          timers.add(first)
+          const timer = setInterval(push, REFRESH_MS)
+          if (typeof timer.unref === 'function') timer.unref()
+          timers.add(timer)
+          return () => {
+            clearInterval(timer)
+            timers.delete(timer)
+            panelEmitters.delete(emit)
+          }
+        },
+        actions: {
+          diagRefresh: () => { invalidatePatches(); setTimeout(() => { try { push(true) } catch { /* 下一拍定时器会再推 */ } }, 0); return { toast: '已刷新' } },
+          diagCopy: () => {
+            try {
+              // copy 效果上限 8000 字：快照里的 diagFull 已截到 7800 字以内，这里再兜一层。
+              const t = String(lastOf(home)?.diagFull || lastOf(home)?.diagText || '').slice(0, 7900)
+              if (!t) return { toast: '还没算好，稍后再点一次' }
+              return { copy: t, toast: '排障文本已复制' }
+            } catch (error) {
+              return { toast: `复制失败：${String(error?.message || error).slice(0, 20)}` }
+            }
+          },
+        },
+      }))
+      registered.push('panel:diag')
+    } catch (error) {
+      warn(`排障面板注册失败：${error?.message || error}`)
     }
   }
 

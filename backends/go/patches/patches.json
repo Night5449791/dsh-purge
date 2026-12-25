@@ -2343,6 +2343,7 @@
   {
     "id": 62,
     "name": "OFFICIAL_TOOL_ASK_FAILOPEN",
+    "fallback": false,
     "layer": "代码",
     "layer_en": "Code",
     "desc": "无审批通道时放行；用户点拒绝仍 deny / fail-open only without UI channel",
@@ -2834,6 +2835,7 @@
   {
     "id": 91,
     "name": "BROWSER_COOKIE_NAME_IGNORE_PORT",
+    "fallback": false,
     "layer": "代码",
     "layer_en": "Code",
     "desc": "会话 cookie 名忽略端口，避免随机端口累积 cookie 撑爆请求头（431）",
@@ -2878,6 +2880,7 @@
   {
     "id": 94,
     "name": "SCRUB_HISTORY",
+    "fallback": false,
     "layer": "代码",
     "layer_en": "Code",
     "desc": "历史清洗：请求视图里的旧拒绝回复作废（不落盘）/ void stale refusals in the request view",

@@ -3,10 +3,13 @@
 // 这套步骤原本在 settle.mjs 与 update-worker.mjs 里各写一遍，只有后者带 topUp，
 // 于是「点按钮能补备份、跑 install.sh 不能」。抽成共用后要保证：
 //   ① 每一步失败都记进 problems，不静默吞掉；
-//   ② 没有 prepare 时不做 topUp（settle 路径不该多跑一次网络）；
-//   ③ 有 prepare 时在还原之前补备份。
+//   ② 不传 prepare 的调用方（如测试/别的入口）不做 topUp；
+//   ③ 传了 prepare（settle.mjs 与 update-worker 这两条更新收尾都会传）就在还原之前补备份。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { runSettleSteps } from '../patches/lib/settle-steps.mjs'
 
 function fakeCtx(overrides = {}) {
@@ -130,4 +133,18 @@ test('topUp 的日志字段与原来一致（filled/failed）', async () => {
   await runSettleSteps(ctx)
   assert.deepEqual(seen, [['ok', { filled: 2, failed: 0 }]])
 })
+
+test('设置页关掉自动重打时跳过第 3/4 步并记 patch/auto-reapply-off', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-'))
+  fs.mkdirSync(path.join(dir, 'dsh-purge'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'dsh-purge', 'state.json'), JSON.stringify({ autoReapply: false }))
+  const logs = []
+  const ctx = fakeCtx({ home: dir, log: (step, status) => { logs.push([step, status]) } })
+  const { problems } = await runSettleSteps(ctx)
+  assert.deepEqual(problems, [])
+  assert.ok(!ctx.calls.includes('revert') && !ctx.calls.includes('apply'), JSON.stringify(ctx.calls))
+  assert.ok(logs.some(([s, st]) => s === 'patch' && st === 'auto-reapply-off'), JSON.stringify(logs))
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 

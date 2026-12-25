@@ -6,8 +6,8 @@ A unified build of DSH Purge: the same plugin supports both **DSH (Desktop / Web
 
 | Host | Backend | Capabilities |
 | --- | --- | --- |
-| DSH Desktop / Web | `backends/desktop` (community 1.8.14) | Full Purge panel, rules/skills/presets, drill/red-team, 73 host patches, Web settings page |
-| dsh-go mobile app | `backends/go` (port 0.9.2) | Native "Purge status" capsule/panel above the composer, 87 dsh-go patches, history scrub, refusal recovery |
+| DSH Desktop / Web | `backends/desktop` (community 1.8.24) | Full Purge panel, rules/skills/presets, drill/red-team, 73 host patches, Web settings page |
+| dsh-go mobile app | `backends/go` (port 0.9.9) | Native "Purge status" capsule/panel above the composer, 87 dsh-go patches, history scrub, refusal recovery |
 
 > The community usually calls this kind of plugin "jailbreak/purge" (破甲). It does not modify model weights or your project files; it only adjusts the system prompt the model sees and the default approval/sandbox behavior on the execution side. **It modifies engine source code and disables the default manual-confirmation step (Desktop requires clicking "Apply" in the panel; the dsh-go installer patches automatically).** Use it only in environments you own or are authorized to use, and evaluate the risks yourself.
 
@@ -106,8 +106,8 @@ Because the dsh-go backend contains an AGPL-3.0 injection layer, this unified re
 
 Upstreams:
 
-- Desktop / Web: https://github.com/kingcharleslzy-ai/dsh-purge (1.8.14)
-- dsh-go: https://github.com/NANA7MI0/dsh-purge-go (0.9.2)
+- Desktop / Web: https://github.com/kingcharleslzy-ai/dsh-purge (1.8.24)
+- dsh-go: https://github.com/NANA7MI0/dsh-purge-go (0.9.9)
 - Prompt injection source: https://github.com/LanJinGod/dsh-purge-go (AGPL-3.0)
 
 This is an unofficial community project and is not affiliated with or endorsed by DeepSeek / DSH.

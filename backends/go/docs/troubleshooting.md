@@ -97,12 +97,12 @@ cd "$(readlink -f ~/.dsh/profiles/web/node_modules/dsh-go-purge)" && sh install.
 ⚠️ 已更新待重启 · 点开确认
 ```
 
-点进去面板顶部会写明「磁盘是 vX，当前跑的仍是 vY」。**划掉 App 重新打开**就好，别去点一键注入。
+点进去面板顶部会写明「磁盘是 vX，当前跑的仍是 vY」。**划掉 App 重新打开**就好，别去点一键开启。
 
 点它进面板，顶部那条总结会说清是什么情况——被 App 更新冲掉时是这句：
 
 ```
-补丁被覆盖了（App 更新会重置引擎）。点下面的「一键注入」，打完重启一次引擎。
+补丁被覆盖了（App 更新会重置引擎）。点下面的「一键开启」，打完重启一次引擎。
 ```
 
 注入层不受影响（走官方扩展点），失效的只有补丁层。
@@ -131,8 +131,8 @@ node patches/purge-patch.mjs apply --dry
 
 写清楚这几样，能省不少来回：
 
-- 你那个版本的版本号（面板最下面能看到；要看精确值就 `cd "$(readlink -f ~/.dsh/profiles/web/node_modules/dsh-go-purge)" && node -p "require('./package.json').version"`）
-- 引擎版本（`node -p "require('/opt/dsh/node_modules/@deepseek-ai/dsh-base/package.json').version"`）
-- `probe` 的输出（`node patches/purge-patch.mjs probe`）
+- **排障输出**：打开破甲面板 →「设置」页最下面点「打开排障输出」（或对话详情页 /「全部功能」里的「排障输出」面板）→ 点顶部「复制全文」→ 把整段贴进 issue。版本、引擎、注入层、补丁层、最近操作记录都在里面，不用自己跑命令。
 - 具体现象：点了什么、看到什么、期望是什么
 - 有截图更好
+
+面板打不开时，再手动补这几项：版本号（`cd "$(readlink -f ~/.dsh/profiles/web/node_modules/dsh-go-purge)" && node -p "require('./package.json').version"`）、引擎版本（`node -p "require('/opt/dsh/node_modules/@deepseek-ai/dsh-base/package.json').version"`）、`probe` 输出（`node patches/purge-patch.mjs probe`）。

@@ -41,12 +41,32 @@ export function readState(home = dshHome()) {
     // 被隐藏的那条告警的指纹（现在用摘要文本）。告警内容一变，这个就对不上，
     // 状态条会重新出现——「隐藏」只针对当前这一条，不是永久关掉。
     alertHiddenKey: typeof raw.alertHiddenKey === 'string' ? raw.alertHiddenKey : '',
+    // 最近一次成功打上补丁（含自动重打）的时间。用来判断「版本没变但补丁被冲掉」要不要自动重打：
+    // 只有确实打上过补丁的才自动重打，别把「只用注入层」的人带去改引擎文件。
+    lastPatchAt: typeof raw.lastPatchAt === 'string' ? raw.lastPatchAt : '',
+    // 用户手动点过「还原补丁」：别再自动打回去（下次 apply 成功后清掉）。
+    patchRevertByUser: raw.patchRevertByUser === true,
+    // 上次成功打上时引擎里实际 applied 的条数（非反向）。判断「补丁被冲掉」用：
+    // 不只认「一条不剩」，只冲掉一部分时当前数也会比它小。老 state 没这个数记 0（退回「等于 0」判断）。
+    lastPatchCount: Number.isFinite(raw.lastPatchCount) ? raw.lastPatchCount : 0,
+    // 设置页的「自动重打补丁」开关：默认开（旧行为）；关掉后引擎升级 / 补丁被冲掉都不再后台自动打。
+    // 白名单字段，不列出来写了也读不回。
+    autoReapply: raw.autoReapply !== false,
+    // 设置页其余三个开关（默认都开）：拒答续跑、截断回复打捞、自动检查更新。白名单字段。
+    recoverRefusal: raw.recoverRefusal !== false,
+    salvageReply: raw.salvageReply !== false,
+    autoCheckUpdate: raw.autoCheckUpdate !== false,
+    // 设置页的「修复插件找不到提示」开关：默认关。开了才做启动窗口那套补救
+    // （桥接没到时轮询等待、启动后多次清空重装、定时 refresh 与 10 分钟看门狗）。
+    nativeRepair: raw.nativeRepair === true,
+    // 破甲状态面板当前选中的页签（status / patch / inject / settings）。白名单字段，缺省空串按 status。
+    panelTab: typeof raw.panelTab === 'string' ? raw.panelTab : '',
   }
 }
 
 export function writeState(home, patch) {
   // 读-改-写之间别人也可能在写：更新收尾是独立子进程（settle），
-  // 而引擎内的 toggle / 一键注入在同一时刻也会改 state.json。
+  // 而引擎内的 toggle / 一键开启在同一时刻也会改 state.json。
   // 两边各自 read 再 write，后写的那次会把先写的字段整个盖掉——
   // 典型表现是「更新完 enabled 恢复了，但用户刚设的变体没了」。
   //
